@@ -91,9 +91,31 @@ interface ChatCompletionResponse {
   base_resp?: { status_code?: number; status_msg?: string };
 }
 
-interface ModelsResponse {
-  data?: Array<{ id?: string }>;
-  error?: string | { message?: string };
+type ModelListItem = string | { id?: string; name?: string };
+
+type ModelsResponse =
+  | ModelListItem[]
+  | {
+      data?: ModelListItem[];
+      models?: ModelListItem[];
+      error?: string | { message?: string };
+    };
+
+export type ChatMessageContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+
+export type ChatMessageContent = string | ChatMessageContentPart[];
+
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: ChatMessageContent;
+}
+
+export interface ChatCompletionRequestOptions {
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
 }
 
 export interface LlmClientOptions {
@@ -308,6 +330,307 @@ interface RequestAttemptOptions {
   stream?: boolean;
 }
 
+type CompletionAttemptResult =
+  | { kind: 'ok'; text: string }
+  | { kind: 'truncated'; error: LlmRequestError }
+  | { kind: 'empty'; canRetryStream: boolean; error: LlmRequestError }
+  | { kind: 'temperature_unsupported'; error: LlmRequestError }
+  | { kind: 'max_tokens_out_of_range'; error: LlmRequestError };
+
+async function requestCompletionOnce(
+  settings: ModelSettings,
+  messages: ChatMessage[],
+  attempt: RequestAttemptOptions,
+  options: Required<Pick<ChatCompletionRequestOptions, 'timeoutMs' | 'fetchImpl'>> & Pick<ChatCompletionRequestOptions, 'signal'>,
+): Promise<CompletionAttemptResult> {
+  if (options.signal?.aborted) {
+    throw new LlmRequestError('unknown', '请求已取消。', false);
+  }
+  const url = resolveChatCompletionsUrl(settings.baseUrl);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs);
+  const cancel = () => controller.abort();
+  options.signal?.addEventListener('abort', cancel, { once: true });
+
+  try {
+    const payload: Record<string, unknown> = {
+      model: settings.model,
+      messages,
+    };
+    if (!attempt.omitTemperature) payload.temperature = 0.1;
+    if (attempt.maxTokens !== undefined) payload.max_tokens = attempt.maxTokens;
+    if (attempt.stream) payload.stream = true;
+
+    const response = await options.fetchImpl(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: attempt.stream ? 'text/event-stream, application/json' : 'application/json',
+        Authorization: `Bearer ${settings.apiKey}`,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    const bodyText = await response.text();
+    if (response.ok && !bodyText.trim()) {
+      return {
+        kind: 'empty',
+        canRetryStream: !attempt.stream,
+        error: new LlmRequestError(
+          'invalid_json',
+          `模型接口返回了空响应（HTTP ${response.status}），请检查 Base URL 与服务状态。`,
+          true,
+          `URL: ${url}`,
+        ),
+      };
+    }
+
+    let body: ChatCompletionResponse | null = null;
+    const trimmed = bodyText.trim();
+    if (trimmed.startsWith('data:') || trimmed.includes('\ndata:')) {
+      body = parseSseTranscript(bodyText);
+    }
+    if (!body && trimmed) {
+      try {
+        body = JSON.parse(bodyText) as ChatCompletionResponse;
+      } catch {
+        if (response.ok) {
+          const isHtml = /^<!doctype html|^<html/i.test(trimmed);
+          throw new LlmRequestError(
+            'invalid_json',
+            isHtml
+              ? 'API 地址返回了网页（HTML）而非模型接口响应，请检查 Base URL 是否填写正确。'
+              : '模型服务返回了非 JSON 响应，请检查接口地址。',
+            !isHtml,
+            `URL: ${url} | 响应片段: ${trimmed.replace(/\s+/g, ' ').slice(0, 300)}`,
+          );
+        }
+      }
+    }
+    const parsedBody: ChatCompletionResponse = body ?? {};
+
+    if (!response.ok) {
+      const envelopeMessage = errorFromEnvelope(parsedBody);
+      const serverMessage =
+        envelopeMessage?.slice(0, 360) || bodyText.slice(0, 360) || response.statusText;
+      if (response.status === 400 && /temperature/i.test(serverMessage)) {
+        return {
+          kind: 'temperature_unsupported',
+          error: new LlmRequestError('http', `模型不支持当前 temperature 参数：${serverMessage}`, false, serverMessage),
+        };
+      }
+      if (response.status === 400 && /max_tokens/i.test(serverMessage) && attempt.maxTokens) {
+        return {
+          kind: 'max_tokens_out_of_range',
+          error: new LlmRequestError('http', `模型 max_tokens 超出范围：${serverMessage}`, false, serverMessage),
+        };
+      }
+      if (response.status === 401 || response.status === 403) {
+        throw new LlmRequestError('auth', 'API 鉴权失败，请检查 API Key。', false, serverMessage);
+      }
+      if (response.status === 404) {
+        throw new LlmRequestError(
+          'http',
+          `接口或模型不存在（HTTP 404），请打开「模型设置」检查 Base URL 与模型名称（当前：${settings.model}）。`,
+          false,
+          serverMessage,
+        );
+      }
+      if (response.status === 429) {
+        throw new LlmRequestError(
+          'rate_limit',
+          '模型请求过于频繁或额度受限，请稍后重试本步骤。',
+          true,
+          serverMessage,
+        );
+      }
+      throw new LlmRequestError(
+        'http',
+        `模型接口返回 HTTP ${response.status}${envelopeMessage ? `：${envelopeMessage.slice(0, 120)}` : '，请检查配置后重试。'}`,
+        response.status >= 500,
+        serverMessage,
+      );
+    }
+
+    // Some gateways return HTTP 200 with `{ error: { message: "..." } }` or `{ code: 4xx, msg: "..." }`.
+    const okEnvelopeError = errorFromEnvelope(parsedBody);
+    if (okEnvelopeError && !parsedBody.choices?.length) {
+      const authLike = /key|token|auth|unauthorized|令牌|密钥|鉴权/i.test(okEnvelopeError);
+      throw new LlmRequestError(
+        authLike ? 'auth' : 'http',
+        `模型服务返回错误：${okEnvelopeError.slice(0, 160)}`,
+        !authLike,
+        summarizeDebug(url, response.status, bodyText, parsedBody),
+      );
+    }
+
+    const choice = parsedBody.choices?.[0];
+    if (choice?.message?.refusal) {
+      throw new LlmRequestError(
+        'http',
+        '模型拒绝生成本次安全审查内容，请重试或更换模型。',
+        true,
+        choice.message.refusal,
+      );
+    }
+    if (choice?.finish_reason === 'content_filter' || choice?.finish_reason === 'sensitive') {
+      throw new LlmRequestError(
+        'http',
+        '模型输出触发了服务端内容安全过滤（实验涉及剧毒或强氧化剂时部分接口可能误拦截），请重试或更换模型。',
+        true,
+        summarizeDebug(url, response.status, bodyText, parsedBody),
+      );
+    }
+
+    const text = extractCompletionText(parsedBody);
+    if (text) {
+      // If `finish_reason === "length"` cut off the JSON mid-object, retry with a higher token cap.
+      if (choice?.finish_reason === 'length' && !text.trim().endsWith('}') && !text.includes('```')) {
+        return {
+          kind: 'truncated',
+          error: new LlmRequestError(
+            'invalid_json',
+            '模型输出因 Token 上限被截断，JSON 未生成完整。建议切换为快速模型（如 deepseek-flash）或重试。',
+            true,
+            summarizeDebug(url, response.status, bodyText, parsedBody),
+          ),
+        };
+      }
+      return { kind: 'ok', text };
+    }
+
+    if (choice?.finish_reason === 'length') {
+      return {
+        kind: 'truncated',
+        error: new LlmRequestError(
+          'invalid_json',
+          '推理模型在思考阶段耗尽了输出 Token 上限，未生成最终 JSON。建议在「模型设置」中切换为快速模型（如 deepseek-flash）后重试。',
+          true,
+          summarizeDebug(url, response.status, bodyText, parsedBody),
+        ),
+      };
+    }
+
+    return {
+      kind: 'empty',
+      canRetryStream: !attempt.stream && Boolean(parsedBody.choices?.length),
+      error: new LlmRequestError(
+        'invalid_json',
+        '模型未返回可解析的文本内容，请展开「技术详情」核对模型名称与 Base URL，或切换模型后重试。',
+        true,
+        summarizeDebug(url, response.status, bodyText, parsedBody),
+      ),
+    };
+  } catch (error) {
+    if (error instanceof LlmRequestError) throw error;
+    if (isAbortError(error)) {
+      if (options.signal?.aborted) {
+        throw new LlmRequestError('unknown', '请求已取消。', false);
+      }
+      throw new LlmRequestError(
+        'timeout',
+        `模型请求超时（${Math.round(options.timeoutMs / 1000)} 秒）。若使用深度推理模型，可切换为快速模型（如 deepseek-flash）或重试本步骤。`,
+        true,
+      );
+    }
+    if (error instanceof TypeError) {
+      throw new LlmRequestError(
+        'network',
+        '无法连接模型接口。请检查网络、Base URL 及浏览器的跨域设置。',
+        true,
+        error.message,
+      );
+    }
+    throw new LlmRequestError(
+      'unknown',
+      '模型调用发生未知错误，请重试本步骤。',
+      true,
+      error instanceof Error ? error.message : undefined,
+    );
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort', cancel);
+  }
+}
+
+export async function requestChatCompletionText(
+  settings: ModelSettings,
+  messages: ChatMessage[],
+  options: ChatCompletionRequestOptions = {},
+): Promise<string> {
+  const normalized: ModelSettings = {
+    baseUrl: settings.baseUrl.trim(),
+    apiKey: settings.apiKey.trim(),
+    model: settings.model.trim(),
+  };
+  if (!normalized.apiKey) {
+    throw new LlmRequestError('auth', '未配置 API Key，请打开模型设置或使用离线演示模式。', false);
+  }
+  if (!normalized.model) {
+    throw new LlmRequestError('auth', '未配置模型名称，请打开模型设置。', false);
+  }
+
+  const resolvedOptions = {
+    timeoutMs: options.timeoutMs ?? 120_000,
+    fetchImpl: options.fetchImpl ?? defaultFetch,
+    signal: options.signal,
+  };
+
+  const omitTemp = FIXED_TEMPERATURE_MODEL.test(normalized.model);
+  let result = await requestCompletionOnce(normalized, messages, { omitTemperature: omitTemp }, resolvedOptions);
+
+  // 1. Model rejected `temperature: 0.1` (e.g. kimi-k2.5 / reasoning model behind alias)
+  if (result.kind === 'temperature_unsupported' && !omitTemp) {
+    result = await requestCompletionOnce(normalized, messages, { omitTemperature: true }, resolvedOptions);
+  }
+
+  // 2. Server's default `max_tokens` was too small and cut off thinking/output (`finish_reason: length`)
+  if (result.kind === 'truncated') {
+    let retry = await requestCompletionOnce(
+      normalized,
+      messages,
+      { omitTemperature: true, maxTokens: 32_768 },
+      resolvedOptions,
+    );
+    if (retry.kind === 'max_tokens_out_of_range') {
+      retry = await requestCompletionOnce(
+        normalized,
+        messages,
+        { omitTemperature: true, maxTokens: 16_384 },
+        resolvedOptions,
+      );
+    }
+    if (retry.kind === 'max_tokens_out_of_range') {
+      retry = await requestCompletionOnce(
+        normalized,
+        messages,
+        { omitTemperature: true, maxTokens: 8_192 },
+        resolvedOptions,
+      );
+    }
+    result = retry;
+  }
+
+  // 3. Some OpenAI-compatible relays return empty `choices[0].message.content` unless `stream: true` is used
+  if (result.kind === 'empty' && result.canRetryStream) {
+    try {
+      const streamed = await requestCompletionOnce(
+        normalized,
+        messages,
+        { omitTemperature: omitTemp, stream: true },
+        resolvedOptions,
+      );
+      if (streamed.kind === 'ok') return streamed.text;
+    } catch {
+      // Keep the original diagnostic error if the server does not support streaming.
+    }
+  }
+
+  if (result.kind === 'ok') return result.text;
+  throw result.error;
+}
+
 export class LlmEngine implements AgentEngine {
   private readonly settings: ModelSettings;
   private readonly timeoutMs: number;
@@ -376,7 +699,18 @@ export class LlmEngine implements AgentEngine {
     // GLM, Gemini thinking, etc.) count thinking tokens against `max_tokens` and return
     // empty `content` if capped at 2000–3500. Let the provider use the model's native limit,
     // and only escalate `max_tokens` on `finish_reason === "length"`.
-    const raw = await this.requestWithFallbacks(system, user);
+    const raw = await requestChatCompletionText(
+      this.settings,
+      [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ],
+      {
+        timeoutMs: this.timeoutMs,
+        fetchImpl: this.fetchImpl,
+        signal: this.signal,
+      },
+    );
     try {
       return validate(raw);
     } catch (error) {
@@ -390,283 +724,35 @@ export class LlmEngine implements AgentEngine {
       );
     }
   }
-
-  private async requestWithFallbacks(system: string, user: string): Promise<string> {
-    const omitTemp = FIXED_TEMPERATURE_MODEL.test(this.settings.model);
-    let result = await this.requestOnce(system, user, { omitTemperature: omitTemp });
-
-    // 1. Model rejected `temperature: 0.1` (e.g. kimi-k2.5 / reasoning model behind alias)
-    if (result.kind === 'temperature_unsupported' && !omitTemp) {
-      result = await this.requestOnce(system, user, { omitTemperature: true });
-    }
-
-    // 2. Server's default `max_tokens` was too small and cut off thinking/output (`finish_reason: length`)
-    if (result.kind === 'truncated') {
-      let retry = await this.requestOnce(system, user, { omitTemperature: true, maxTokens: 32_768 });
-      if (retry.kind === 'max_tokens_out_of_range') {
-        retry = await this.requestOnce(system, user, { omitTemperature: true, maxTokens: 16_384 });
-      }
-      if (retry.kind === 'max_tokens_out_of_range') {
-        retry = await this.requestOnce(system, user, { omitTemperature: true, maxTokens: 8_192 });
-      }
-      result = retry;
-    }
-
-    // 3. Some OpenAI-compatible relays return empty `choices[0].message.content` unless `stream: true` is used
-    if (result.kind === 'empty' && result.canRetryStream) {
-      try {
-        const streamed = await this.requestOnce(system, user, { omitTemperature: omitTemp, stream: true });
-        if (streamed.kind === 'ok') return streamed.text;
-      } catch {
-        // Keep the original diagnostic error if the server does not support streaming.
-      }
-    }
-
-    if (result.kind === 'ok') return result.text;
-    throw result.error;
-  }
-
-  private async requestOnce(
-    system: string,
-    user: string,
-    attempt: RequestAttemptOptions,
-  ): Promise<
-    | { kind: 'ok'; text: string }
-    | { kind: 'truncated'; error: LlmRequestError }
-    | { kind: 'empty'; canRetryStream: boolean; error: LlmRequestError }
-    | { kind: 'temperature_unsupported'; error: LlmRequestError }
-    | { kind: 'max_tokens_out_of_range'; error: LlmRequestError }
-  > {
-    if (this.signal?.aborted) {
-      throw new LlmRequestError('unknown', '请求已取消。', false);
-    }
-    const url = resolveChatCompletionsUrl(this.settings.baseUrl);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    const cancel = () => controller.abort();
-    this.signal?.addEventListener('abort', cancel, { once: true });
-
-    try {
-      const payload: Record<string, unknown> = {
-        model: this.settings.model,
-        messages: [
-          { role: 'system', content: system },
-          { role: 'user', content: user },
-        ],
-      };
-      if (!attempt.omitTemperature) payload.temperature = 0.1;
-      if (attempt.maxTokens !== undefined) payload.max_tokens = attempt.maxTokens;
-      if (attempt.stream) payload.stream = true;
-
-      const response = await this.fetchImpl(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: attempt.stream ? 'text/event-stream, application/json' : 'application/json',
-          Authorization: `Bearer ${this.settings.apiKey}`,
-        },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
-
-      const bodyText = await response.text();
-      if (response.ok && !bodyText.trim()) {
-        return {
-          kind: 'empty',
-          canRetryStream: !attempt.stream,
-          error: new LlmRequestError(
-            'invalid_json',
-            `模型接口返回了空响应（HTTP ${response.status}），请检查 Base URL 与服务状态。`,
-            true,
-            `URL: ${url}`,
-          ),
-        };
-      }
-
-      let body: ChatCompletionResponse | null = null;
-      const trimmed = bodyText.trim();
-      if (trimmed.startsWith('data:') || trimmed.includes('\ndata:')) {
-        body = parseSseTranscript(bodyText);
-      }
-      if (!body && trimmed) {
-        try {
-          body = JSON.parse(bodyText) as ChatCompletionResponse;
-        } catch {
-          if (response.ok) {
-            const isHtml = /^<!doctype html|^<html/i.test(trimmed);
-            throw new LlmRequestError(
-              'invalid_json',
-              isHtml
-                ? 'API 地址返回了网页（HTML）而非模型接口响应，请检查 Base URL 是否填写正确。'
-                : '模型服务返回了非 JSON 响应，请检查接口地址。',
-              !isHtml,
-              `URL: ${url} | 响应片段: ${trimmed.replace(/\s+/g, ' ').slice(0, 300)}`,
-            );
-          }
-        }
-      }
-      const parsedBody: ChatCompletionResponse = body ?? {};
-
-      if (!response.ok) {
-        const envelopeMessage = errorFromEnvelope(parsedBody);
-        const serverMessage =
-          envelopeMessage?.slice(0, 360) || bodyText.slice(0, 360) || response.statusText;
-        if (response.status === 400 && /temperature/i.test(serverMessage)) {
-          return {
-            kind: 'temperature_unsupported',
-            error: new LlmRequestError('http', `模型不支持当前 temperature 参数：${serverMessage}`, false, serverMessage),
-          };
-        }
-        if (response.status === 400 && /max_tokens/i.test(serverMessage) && attempt.maxTokens) {
-          return {
-            kind: 'max_tokens_out_of_range',
-            error: new LlmRequestError('http', `模型 max_tokens 超出范围：${serverMessage}`, false, serverMessage),
-          };
-        }
-        if (response.status === 401 || response.status === 403) {
-          throw new LlmRequestError('auth', 'API 鉴权失败，请检查 API Key。', false, serverMessage);
-        }
-        if (response.status === 404) {
-          throw new LlmRequestError(
-            'http',
-            `接口或模型不存在（HTTP 404），请打开「模型设置」检查 Base URL 与模型名称（当前：${this.settings.model}）。`,
-            false,
-            serverMessage,
-          );
-        }
-        if (response.status === 429) {
-          throw new LlmRequestError(
-            'rate_limit',
-            '模型请求过于频繁或额度受限，请稍后重试本步骤。',
-            true,
-            serverMessage,
-          );
-        }
-        throw new LlmRequestError(
-          'http',
-          `模型接口返回 HTTP ${response.status}${envelopeMessage ? `：${envelopeMessage.slice(0, 120)}` : '，请检查配置后重试。'}`,
-          response.status >= 500,
-          serverMessage,
-        );
-      }
-
-      // Some gateways return HTTP 200 with `{ error: { message: "..." } }` or `{ code: 4xx, msg: "..." }`.
-      const okEnvelopeError = errorFromEnvelope(parsedBody);
-      if (okEnvelopeError && !parsedBody.choices?.length) {
-        const authLike = /key|token|auth|unauthorized|令牌|密钥|鉴权/i.test(okEnvelopeError);
-        throw new LlmRequestError(
-          authLike ? 'auth' : 'http',
-          `模型服务返回错误：${okEnvelopeError.slice(0, 160)}`,
-          !authLike,
-          summarizeDebug(url, response.status, bodyText, parsedBody),
-        );
-      }
-
-      const choice = parsedBody.choices?.[0];
-      if (choice?.message?.refusal) {
-        throw new LlmRequestError(
-          'http',
-          '模型拒绝生成本次安全审查内容，请重试或更换模型。',
-          true,
-          choice.message.refusal,
-        );
-      }
-      if (choice?.finish_reason === 'content_filter' || choice?.finish_reason === 'sensitive') {
-        throw new LlmRequestError(
-          'http',
-          '模型输出触发了服务端内容安全过滤（实验涉及剧毒或强氧化剂时部分接口可能误拦截），请重试或更换模型。',
-          true,
-          summarizeDebug(url, response.status, bodyText, parsedBody),
-        );
-      }
-
-      const text = extractCompletionText(parsedBody);
-      if (text) {
-        // If `finish_reason === "length"` cut off the JSON mid-object, retry with a higher token cap.
-        if (choice?.finish_reason === 'length' && !text.trim().endsWith('}') && !text.includes('```')) {
-          return {
-            kind: 'truncated',
-            error: new LlmRequestError(
-              'invalid_json',
-              '模型输出因 Token 上限被截断，JSON 未生成完整。建议切换为快速模型（如 deepseek-flash）或重试。',
-              true,
-              summarizeDebug(url, response.status, bodyText, parsedBody),
-            ),
-          };
-        }
-        return { kind: 'ok', text };
-      }
-
-      if (choice?.finish_reason === 'length') {
-        return {
-          kind: 'truncated',
-          error: new LlmRequestError(
-            'invalid_json',
-            '推理模型在思考阶段耗尽了输出 Token 上限，未生成最终 JSON。建议在「模型设置」中切换为快速模型（如 deepseek-flash）后重试。',
-            true,
-            summarizeDebug(url, response.status, bodyText, parsedBody),
-          ),
-        };
-      }
-
-      return {
-        kind: 'empty',
-        canRetryStream: !attempt.stream && Boolean(parsedBody.choices?.length),
-        error: new LlmRequestError(
-          'invalid_json',
-          '模型未返回可解析的文本内容，请展开「技术详情」核对模型名称与 Base URL，或切换模型后重试。',
-          true,
-          summarizeDebug(url, response.status, bodyText, parsedBody),
-        ),
-      };
-    } catch (error) {
-      if (error instanceof LlmRequestError) throw error;
-      if (isAbortError(error)) {
-        if (this.signal?.aborted) {
-          throw new LlmRequestError('unknown', '请求已取消。', false);
-        }
-        throw new LlmRequestError(
-          'timeout',
-          `模型请求超时（${Math.round(this.timeoutMs / 1000)} 秒）。若使用深度推理模型，可切换为快速模型（如 deepseek-flash）或重试本步骤。`,
-          true,
-        );
-      }
-      if (error instanceof TypeError) {
-        throw new LlmRequestError(
-          'network',
-          '无法连接模型接口。请检查网络、Base URL 及浏览器的跨域设置。',
-          true,
-          error.message,
-        );
-      }
-      throw new LlmRequestError(
-        'unknown',
-        '模型调用发生未知错误，请重试本步骤。',
-        true,
-        error instanceof Error ? error.message : undefined,
-      );
-    } finally {
-      clearTimeout(timer);
-      this.signal?.removeEventListener('abort', cancel);
-    }
-  }
 }
 
 export function createLlmEngine(settings: ModelSettings, options?: LlmClientOptions): LlmEngine {
   return new LlmEngine(settings, options);
 }
 
+function extractModelId(item: ModelListItem): string {
+  if (typeof item === 'string') return item.trim();
+  if (item && typeof item === 'object') {
+    if (typeof item.id === 'string') return item.id.trim();
+    if (typeof item.name === 'string') return item.name.trim();
+  }
+  return '';
+}
+
 export async function fetchModelIds(
   settings: Pick<ModelSettings, 'baseUrl' | 'apiKey'>,
-  options: { timeoutMs?: number; fetchImpl?: typeof fetch } = {},
+  options: { timeoutMs?: number; fetchImpl?: typeof fetch; signal?: AbortSignal } = {},
 ): Promise<string[]> {
   const baseUrl = settings.baseUrl.trim();
   const apiKey = settings.apiKey.trim();
   if (!baseUrl) throw new LlmRequestError('auth', '请先填写 API 地址。', false);
   if (!apiKey) throw new LlmRequestError('auth', '请先填写 API Key。', false);
+  if (options.signal?.aborted) throw new LlmRequestError('unknown', '请求已取消。', false);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 15_000);
+  const cancel = () => controller.abort();
+  options.signal?.addEventListener('abort', cancel, { once: true });
   const request = options.fetchImpl ?? defaultFetch;
 
   try {
@@ -681,7 +767,9 @@ export async function fetchModelIds(
     } catch {
       throw new LlmRequestError('invalid_json', '模型列表返回了非 JSON 响应，请检查 API 地址。', true, bodyText.slice(0, 300));
     }
-    const errText = typeof body.error === 'string' ? body.error : body.error?.message;
+    const errText = !Array.isArray(body)
+      ? (typeof body.error === 'string' ? body.error : body.error?.message)
+      : undefined;
     if (!response.ok) {
       const detail = errText?.slice(0, 300) || bodyText.slice(0, 300) || response.statusText;
       if (response.status === 401 || response.status === 403) {
@@ -693,14 +781,22 @@ export async function fetchModelIds(
       throw new LlmRequestError('http', `模型列表接口返回 HTTP ${response.status}。`, response.status >= 500, detail);
     }
 
-    const ids = (body.data ?? [])
-      .map((item) => typeof item.id === 'string' ? item.id.trim() : '')
-      .filter(Boolean);
+    const entries = Array.isArray(body)
+      ? body
+      : Array.isArray(body.data)
+        ? body.data
+        : Array.isArray(body.models)
+          ? body.models
+          : [];
+    const ids = entries.map(extractModelId).filter(Boolean);
     if (!ids.length) throw new LlmRequestError('schema_validation', '模型列表为空或格式不受支持。', true);
     return [...new Set(ids)].sort((a, b) => a.localeCompare(b));
   } catch (error) {
     if (error instanceof LlmRequestError) throw error;
     if (isAbortError(error)) {
+      if (options.signal?.aborted) {
+        throw new LlmRequestError('unknown', '请求已取消。', false);
+      }
       throw new LlmRequestError('timeout', '拉取模型列表超时，请重试。', true);
     }
     if (error instanceof TypeError) {
@@ -709,5 +805,6 @@ export async function fetchModelIds(
     throw new LlmRequestError('unknown', '拉取模型列表失败，请重试。', true, error instanceof Error ? error.message : undefined);
   } finally {
     clearTimeout(timer);
+    options.signal?.removeEventListener('abort', cancel);
   }
 }

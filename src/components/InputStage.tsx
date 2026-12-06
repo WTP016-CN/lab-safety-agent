@@ -1,5 +1,6 @@
-import { ArrowRight, Beaker, CheckCircle2, CircleAlert, FileText, FileUp, FlaskConical, Loader2, Mountain, RefreshCw, ShieldCheck, Waves } from 'lucide-react';
+import { ArrowRight, Beaker, CheckCircle2, CircleAlert, FileText, FileUp, FlaskConical, Loader2, Mountain, RefreshCw, Settings2, ShieldCheck, Trash2, Waves } from 'lucide-react';
 import { useRef, useState, type ChangeEvent, type DragEvent } from 'react';
+import { isValidChatCompletionsUrl } from '../agent/llmClient';
 import { PRESETS } from '../data/presets';
 import type { ExperimentInput, ModelSettings } from '../agent/types';
 import type { PdfExtractResult } from '../utils/pdfExtract';
@@ -21,9 +22,10 @@ interface InputStageProps {
   mockMode?: boolean;
   input?: ExperimentInput;
   onInput?: (input: ExperimentInput) => void;
+  onOpenSettings?: () => void;
 }
 
-export function InputStage({ onStart, disabled, settings, mockMode, input, onInput }: InputStageProps) {
+export function InputStage({ onStart, disabled, settings, mockMode, input, onInput, onOpenSettings }: InputStageProps) {
   const [internalInput, setInternalInput] = useState<ExperimentInput>(EMPTY_INPUT);
   const [presetId, setPresetId] = useState<string>();
   const [pdfStatus, setPdfStatus] = useState<PdfStatus | null>(null);
@@ -36,7 +38,11 @@ export function InputStage({ onStart, disabled, settings, mockMode, input, onInp
 
   const effectiveSettings = settings ?? loadSettings();
   const effectiveMockMode = mockMode ?? storedMockMode();
-  const canUsePdf = !effectiveMockMode && Boolean(effectiveSettings.apiKey.trim());
+  const aiPdfReady =
+    !effectiveMockMode &&
+    isValidChatCompletionsUrl(effectiveSettings.baseUrl) &&
+    Boolean(effectiveSettings.apiKey.trim()) &&
+    Boolean(effectiveSettings.model.trim());
   const pdfLoading = pdfStatus?.state === 'loading';
   const filledCount = [currentInput.name, currentInput.procedure, currentInput.reagentListText].filter(
     (value) => value.trim().length > 0,
@@ -46,6 +52,13 @@ export function InputStage({ onStart, disabled, settings, mockMode, input, onInp
   const updateInput = (next: ExperimentInput) => {
     setInternalInput(next);
     onInput?.(next);
+  };
+
+  const clearForm = () => {
+    updateInput(EMPTY_INPUT);
+    setPresetId(undefined);
+    setPdfStatus(null);
+    lastFileRef.current = null;
   };
 
   const importPdf = async (file: File) => {
@@ -60,6 +73,7 @@ export function InputStage({ onStart, disabled, settings, mockMode, input, onInp
       const { applyPdfExtraction, extractPdfContent } = await import('../utils/pdfExtract');
       const result = await extractPdfContent(file, {
         settings: effectiveSettings,
+        useAi: aiPdfReady,
         onProgress: (message) => setPdfStatus({ state: 'loading', message }),
       });
       const base = inputRef.current;
@@ -88,7 +102,7 @@ export function InputStage({ onStart, disabled, settings, mockMode, input, onInp
   };
 
   const onDragOver = (event: DragEvent<HTMLDivElement>) => {
-    if (!canUsePdf || pdfLoading || disabled) return;
+    if (pdfLoading || disabled) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = 'copy';
     if (!isDragOver) setIsDragOver(true);
@@ -103,7 +117,7 @@ export function InputStage({ onStart, disabled, settings, mockMode, input, onInp
   const onDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setIsDragOver(false);
-    if (!canUsePdf || pdfLoading || disabled) return;
+    if (pdfLoading || disabled) return;
     const file = event.dataTransfer.files?.[0];
     if (file) void importPdf(file);
   };
@@ -139,25 +153,53 @@ export function InputStage({ onStart, disabled, settings, mockMode, input, onInp
           <div><h2>新建安全审查</h2><p>请提供真实、完整的实验信息</p></div>
           <span className={`required-note${valid ? ' ready' : ''}`}>{valid ? '信息已就绪' : `已填 ${filledCount} / 3 项必填`}</span>
         </div>
-        {canUsePdf && <div className={`pdf-import${isDragOver ? ' is-drag-over' : ''}`} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
+        <div className={`pdf-import${isDragOver ? ' is-drag-over' : ''}`} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
           <div className="pdf-import-head">
             <span className="pdf-import-icon"><FileUp size={19} /></span>
-            <div className="pdf-import-copy"><strong>上传或拖入实验 PDF</strong><p>自动提取文字并填入下方表单，不会覆盖已有实验名称。</p></div>
-            <label className={`secondary pdf-upload-button${pdfLoading ? ' disabled' : ''}`}>
+            <div className="pdf-import-copy">
+              <strong>上传或拖入实验教材 PDF</strong>
+              <p>
+                {aiPdfReady
+                  ? 'AI 自动识别教材中的实验名称、实验步骤与拟用试剂，并自动填入下方表单。'
+                  : '文本型 PDF 将在本地提取并尝试分段填入；关闭离线演示并配置模型后可启用 AI 智能语义拆分与扫描件识别。'}
+              </p>
+            </div>
+            <label className={`secondary pdf-upload-button${pdfLoading || disabled ? ' disabled' : ''}`}>
               {pdfLoading ? <Loader2 size={15} className="spin" /> : <FileUp size={15} />}
               {pdfLoading ? '识别中…' : '选择 PDF'}
               <input type="file" accept="application/pdf,.pdf" onChange={onFileChange} disabled={pdfLoading || disabled} />
             </label>
           </div>
-          <p className="pdf-import-note">文本层可直接识别；扫描版会把关键页面渲染为图片，依赖所选模型支持视觉输入。PDF 与图片只在本机浏览器处理，或发送给你配置的模型，不会持久化保存，API Key 也不会写入识别结果。</p>
+          <div className="pdf-import-note">
+            <span>
+              {aiPdfReady
+                ? '已启用 AI 智能结构化解析（支持文本型与扫描件）。PDF 与图片只在本机浏览器处理，或发送给你配置的模型，不会持久化保存。'
+                : '当前为本地文本分段模式（扫描件需配置支持视觉输入的 AI 模型）。PDF 仅在浏览器本机读取，不会持久化保存。'}
+            </span>
+            {!aiPdfReady && onOpenSettings && (
+              <button type="button" className="pdf-config-link" onClick={onOpenSettings}>
+                <Settings2 size={13} /> 去配置模型
+              </button>
+            )}
+          </div>
           {pdfStatus?.state === 'loading' && <div className="pdf-import-status loading" role="status" aria-live="polite"><Loader2 size={16} className="spin" /><div><strong>正在识别 PDF</strong><p>{pdfStatus.message}</p></div></div>}
           {pdfStatus?.state === 'success' && <div className="pdf-import-status success" role="status"><CheckCircle2 size={16} /><div><strong>{pdfStatus.message}</strong><p>{pdfStatus.detail}</p></div></div>}
           {pdfStatus?.state === 'error' && <div className="error-panel pdf-error" role="alert"><CircleAlert size={22} /><div className="error-panel-body"><strong>{pdfStatus.message}</strong><p>可以重试识别，或先手动填写表单。</p>{pdfStatus.detail && <details><summary>技术详情</summary><code>{pdfStatus.detail}</code></details>}<button type="button" className="secondary" onClick={retryImport}><RefreshCw size={16} /> 重试识别</button></div></div>}
-        </div>}
+        </div>
         <label className="field"><span>实验名称 <b>*</b></span><input value={currentInput.name} onChange={(e) => updateInput({ ...currentInput, name: e.target.value })} placeholder="例如：重铬酸钾法测定水样 COD" /></label>
         <label className="field"><span>实验步骤 <b>*</b></span><textarea rows={5} value={currentInput.procedure} onChange={(e) => updateInput({ ...currentInput, procedure: e.target.value })} placeholder="描述操作流程，包括加热、消解、温度、时间和废液处理方式…" /></label>
         <label className="field"><span>拟用试剂清单 <b>*</b><small>每行一种，建议注明浓度、用量及 CAS</small></span><textarea rows={5} value={currentInput.reagentListText} onChange={(e) => updateInput({ ...currentInput, reagentListText: e.target.value })} placeholder={'重铬酸钾（0.25 mol/L，10.0 mL）\n浓硫酸（98%，约 30 mL）'} /></label>
-        <div className="form-footer"><span><FileText size={15} /> AI 可能追问强酸浓度、加热方式及试剂规模</span><button className="primary" type="submit" disabled={!valid || disabled || pdfLoading}>开始智能审查 <ArrowRight size={18} /></button></div>
+        <div className="form-footer">
+          <span><FileText size={15} /> AI 可能追问强酸浓度、加热方式及试剂规模</span>
+          <div className="form-footer-actions">
+            {filledCount > 0 && !disabled && !pdfLoading && (
+              <button type="button" className="secondary clear-form-button" onClick={clearForm}>
+                <Trash2 size={15} /> 清空表单
+              </button>
+            )}
+            <button className="primary" type="submit" disabled={!valid || disabled || pdfLoading}>开始智能审查 <ArrowRight size={18} /></button>
+          </div>
+        </div>
       </form>
     </div>
   );
@@ -173,28 +215,38 @@ function storedMockMode(): boolean {
 
 function describeResult(result: PdfExtractResult): string {
   if (result.mode === 'vision') {
-    const scope = result.visionPageCount < result.pageCount
-      ? `扫描版视觉识别（前 ${result.visionPageCount} 页）`
-      : '扫描版视觉识别';
-    return scope;
+    return result.visionPageCount < result.pageCount
+      ? `AI 视觉识别与智能分段（前 ${result.visionPageCount} 页）`
+      : 'AI 视觉识别与智能分段';
   }
-  if (result.mode === 'mixed') return '文本层 + 扫描页视觉识别';
-  return '文本层识别';
+  if (result.mode === 'mixed') {
+    return result.aiStructured ? '文本层 + 视觉页 · AI 智能分段' : '文本层 + 扫描页识别';
+  }
+  return result.aiStructured ? 'AI 智能分段' : '本地文本分段';
 }
 
 function describeSuccess(input: ExperimentInput, result: PdfExtractResult): string {
+  const filledFields: string[] = [];
+  if (!input.name.trim() && result.title.trim()) filledFields.push('实验名称');
+  if (result.procedure.trim()) filledFields.push('实验步骤');
+  if (result.reagentListText.trim()) filledFields.push('拟用试剂清单');
+
   const notes: string[] = [];
-  if (!input.name.trim() && result.title.trim()) notes.push('已填入识别到的实验名称');
-  if (!input.name.trim() && !result.title.trim()) notes.push('未识别到实验名称，请手动补充');
-  if (result.procedure.trim() && result.reagentListText.trim()) notes.push('实验步骤与试剂清单已合并，请核对后修改');
-  else if (result.procedure.trim()) notes.push('已填入实验步骤；未能自动区分试剂清单，请手动整理');
-  else if (result.reagentListText.trim()) notes.push('仅识别到试剂清单，请补充实验步骤');
-  else notes.push('未识别到可用正文，请手动填写');
+  if (filledFields.length > 0) {
+    notes.push(`已自动填入${filledFields.join('、')}`);
+  } else {
+    notes.push('未识别到可自动填入的有效内容，请手动填写');
+  }
+  if (input.name.trim()) notes.push('保留了已有实验名称');
+  else if (!result.title.trim()) notes.push('未识别到实验名称，请手动补充');
+  if (result.procedure.trim() && !result.reagentListText.trim()) {
+    notes.push('未能自动拆分出独立的试剂清单，请核对补充');
+  }
   if (result.mode === 'vision' && result.visionPageCount < result.pageCount) {
     notes.push(`扫描版共 ${result.pageCount} 页，当前识别前 ${result.visionPageCount} 页`);
   }
   if (result.warning) notes.push(result.warning);
-  return `${notes.join('；')}。`;
+  return `${notes.join('；')}。请核对无误后开始审查。`;
 }
 
 function readErrorDetail(error: unknown): string | undefined {

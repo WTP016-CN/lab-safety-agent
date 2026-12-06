@@ -6,6 +6,7 @@ import {
   fetchModelIds,
   isValidChatCompletionsUrl,
   parseSseTranscript,
+  requestChatCompletionText,
   resolveChatCompletionsUrl,
   resolveModelsUrl,
 } from '../src/agent/llmClient';
@@ -54,6 +55,49 @@ describe('model endpoint helpers', () => {
     const models = await fetchModelIds({ baseUrl: 'https://api.example.com/v1/chat/completions', apiKey: 'sk-test' }, { fetchImpl });
     expect(models).toEqual(['deepseek-flash', 'deepseek-v4-pro']);
     expect(fetchImpl).toHaveBeenCalledWith('https://api.example.com/v1/models', expect.objectContaining({ headers: { Authorization: 'Bearer sk-test' } }));
+  });
+
+  it('supports models array responses and external AbortSignal in fetchModelIds', async () => {
+    const fetchModels = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ models: [{ id: 'qwen-max' }, { id: 'deepseek-flash' }] })),
+    );
+    const list = await fetchModelIds(
+      { baseUrl: 'https://api.example.com/v1/chat/completions', apiKey: 'sk-test' },
+      { fetchImpl: fetchModels as typeof fetch },
+    );
+    expect(list).toEqual(['deepseek-flash', 'qwen-max']);
+
+    const controller = new AbortController();
+    const abortingFetch = vi.fn((_url: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((_, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+    }));
+    const pending = fetchModelIds(
+      { baseUrl: 'https://api.example.com/v1/chat/completions', apiKey: 'sk-test' },
+      { fetchImpl: abortingFetch as typeof fetch, signal: controller.signal },
+    );
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ retryable: false });
+  });
+
+  it('sends multimodal messages through requestChatCompletionText', async () => {
+    let sentMessages: unknown;
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      sentMessages = (JSON.parse(String(init?.body)) as { messages?: unknown }).messages;
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"title":"COD"}' } }] }));
+    });
+    const text = await requestChatCompletionText(
+      { baseUrl: 'https://api.example.com/v1/chat/completions', apiKey: 'sk-test', model: 'gpt-4o' },
+      [{
+        role: 'user',
+        content: [
+          { type: 'text', text: '识别实验' },
+          { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,AAA' } },
+        ],
+      }],
+      { fetchImpl: fetchImpl as typeof fetch },
+    );
+    expect(text).toBe('{"title":"COD"}');
+    expect(Array.isArray(sentMessages)).toBe(true);
   });
 });
 
