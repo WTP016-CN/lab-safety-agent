@@ -6,3 +6,5 @@ output/
 .playwright-cli/
 tsconfig.tsbuildinfo
 *.pptx
+*.docx
+AGENTS.md
