@@ -18,7 +18,11 @@ export function ClarifyStage({ session, onSubmit, onRetry }: { session: SessionC
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { setAnswers(initialAnswers(round)); }, [session.id, round.round]);
   const busy = session.workflow.status === 'running';
-  const complete = round.questions.every((question) => !question.required || answers.find((answer) => answer.questionId === question.id)?.value.length);
+  const requiredQuestions = round.questions.filter((question) => question.required);
+  const completedRequired = requiredQuestions.filter((question) =>
+    Boolean(answers.find((answer) => answer.questionId === question.id)?.value.length),
+  ).length;
+  const complete = completedRequired === requiredQuestions.length;
 
   return <div className="clarify-stage">
     <div className="stage-title"><span className="stage-symbol"><MessageCircleQuestion size={24} /></span><div><span className="eyebrow">CONTEXT CHECK · 第 {round.round} 轮追问</span><h2>先补充关键安全信息</h2><p>完整的信息是可靠审查的前提。回答后将自动重新评估。</p></div>{session.parse && <RiskBadge risk={session.parse.initialRisk} />}</div>
@@ -28,10 +32,21 @@ export function ClarifyStage({ session, onSubmit, onRetry }: { session: SessionC
       {round.questions.map((question, index) => {
         const answer = answers.find((item) => item.questionId === question.id);
         const update = (next: Partial<ClarificationAnswer>) => setAnswers((current) => current.map((item) => item.questionId === question.id ? { ...item, ...next } : item));
-        return <fieldset className="question" key={question.id}><legend><span>{index + 1}</span>{question.prompt}{question.required && <b>*</b>}</legend><p className="rationale">{question.rationale}</p><div className="option-grid">{question.options.map((option) => <label className={`option ${answer?.value.includes(option.value) ? 'checked' : ''}`} key={option.value}><input type={question.control === 'single' ? 'radio' : 'checkbox'} name={`${round.round}-${question.id}`} checked={answer?.value.includes(option.value) ?? false} onChange={() => update({ value: question.control === 'single' ? [option.value] : answer?.value.includes(option.value) ? answer.value.filter((value) => value !== option.value) : [...(answer?.value ?? []), option.value] })} /><span>{option.label}</span></label>)}</div>{question.allowSupplement && <input className="supplement" value={answer?.supplement ?? ''} onChange={(e) => update({ supplement: e.target.value })} placeholder="补充说明（可选）：浓度、体积、设备型号等" />}</fieldset>;
+        return <fieldset className="question" key={question.id}><legend><span>{index + 1}</span>{question.prompt}{question.required && <b>*</b>}</legend><p className="rationale">{question.rationale}</p><div className="option-grid">{question.options.map((option) => {
+          const isChecked = answer?.value.includes(option.value) ?? false;
+          return <label className={`option ${question.control} ${isChecked ? 'checked' : ''}`} key={option.value}><input type={question.control === 'single' ? 'radio' : 'checkbox'} name={`${round.round}-${question.id}`} checked={isChecked} onChange={() => update({ value: question.control === 'single' ? [option.value] : isChecked ? (answer?.value ?? []).filter((value) => value !== option.value) : [...(answer?.value ?? []), option.value] })} /><span className="option-indicator" aria-hidden="true" /><span className="option-label">{option.label}</span></label>;
+        })}</div>{question.allowSupplement && <input className="supplement" value={answer?.supplement ?? ''} onChange={(e) => update({ supplement: e.target.value })} placeholder="补充说明（可选）：浓度、体积、设备型号等" />}</fieldset>;
       })}
       {session.workflow.error && <ErrorPanel error={session.workflow.error} onRetry={onRetry} />}
-      <div className="form-footer"><span><ShieldAlert size={16} /> 不确定时请选择“不确定”，不要猜测实验条件</span><button className="primary" disabled={!complete || busy}>{busy ? <><span className="spinner" /> 正在重新评估…</> : <>提交并继续 <ArrowRight size={17} /></>}</button></div>
+      <div className="form-footer">
+        <div className="clarify-meta">
+          <span><ShieldAlert size={16} /> 不确定时请选择“不确定”，不要猜测实验条件</span>
+          <span className={`clarify-progress${complete ? ' ready' : ''}`}>
+            {requiredQuestions.length > 0 ? `已完成 ${completedRequired} / ${requiredQuestions.length} 项必答` : '补充说明（可选）'}
+          </span>
+        </div>
+        <button className="primary" disabled={!complete || busy}>{busy ? <><span className="spinner" /> 正在重新评估…</> : <>提交并继续 <ArrowRight size={17} /></>}</button>
+      </div>
     </form>
   </div>;
 }

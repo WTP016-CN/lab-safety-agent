@@ -1,5 +1,5 @@
 import { ArrowRight, Beaker, CheckCircle2, CircleAlert, FileText, FileUp, FlaskConical, Loader2, Mountain, RefreshCw, ShieldCheck, Waves } from 'lucide-react';
-import { useRef, useState, type ChangeEvent } from 'react';
+import { useRef, useState, type ChangeEvent, type DragEvent } from 'react';
 import { PRESETS } from '../data/presets';
 import type { ExperimentInput, ModelSettings } from '../agent/types';
 import type { PdfExtractResult } from '../utils/pdfExtract';
@@ -27,6 +27,7 @@ export function InputStage({ onStart, disabled, settings, mockMode, input, onInp
   const [internalInput, setInternalInput] = useState<ExperimentInput>(EMPTY_INPUT);
   const [presetId, setPresetId] = useState<string>();
   const [pdfStatus, setPdfStatus] = useState<PdfStatus | null>(null);
+  const [isDragOver, setIsDragOver] = useState(false);
   const lastFileRef = useRef<File | null>(null);
   const controlled = input !== undefined && onInput !== undefined;
   const currentInput = controlled && input ? input : internalInput;
@@ -37,7 +38,10 @@ export function InputStage({ onStart, disabled, settings, mockMode, input, onInp
   const effectiveMockMode = mockMode ?? storedMockMode();
   const canUsePdf = !effectiveMockMode && Boolean(effectiveSettings.apiKey.trim());
   const pdfLoading = pdfStatus?.state === 'loading';
-  const valid = Boolean(currentInput.name.trim() && currentInput.procedure.trim() && currentInput.reagentListText.trim());
+  const filledCount = [currentInput.name, currentInput.procedure, currentInput.reagentListText].filter(
+    (value) => value.trim().length > 0,
+  ).length;
+  const valid = filledCount === 3;
 
   const updateInput = (next: ExperimentInput) => {
     setInternalInput(next);
@@ -83,6 +87,27 @@ export function InputStage({ onStart, disabled, settings, mockMode, input, onInp
     if (file) void importPdf(file);
   };
 
+  const onDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!canUsePdf || pdfLoading || disabled) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    if (!isDragOver) setIsDragOver(true);
+  };
+
+  const onDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      setIsDragOver(false);
+    }
+  };
+
+  const onDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setIsDragOver(false);
+    if (!canUsePdf || pdfLoading || disabled) return;
+    const file = event.dataTransfer.files?.[0];
+    if (file) void importPdf(file);
+  };
+
   const retryImport = () => {
     const file = lastFileRef.current;
     if (file) void importPdf(file);
@@ -109,11 +134,15 @@ export function InputStage({ onStart, disabled, settings, mockMode, input, onInp
         </div>
       </section>
       <form className="card experiment-form" onSubmit={(event) => { event.preventDefault(); if (valid) onStart(currentInput); }}>
-        <div className="form-heading"><span className="form-icon"><Beaker size={20} /></span><div><h2>新建安全审查</h2><p>请提供真实、完整的实验信息</p></div><span className="required-note">* 为必填项</span></div>
-        {canUsePdf && <div className="pdf-import">
+        <div className="form-heading">
+          <span className="form-icon"><Beaker size={20} /></span>
+          <div><h2>新建安全审查</h2><p>请提供真实、完整的实验信息</p></div>
+          <span className={`required-note${valid ? ' ready' : ''}`}>{valid ? '信息已就绪' : `已填 ${filledCount} / 3 项必填`}</span>
+        </div>
+        {canUsePdf && <div className={`pdf-import${isDragOver ? ' is-drag-over' : ''}`} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
           <div className="pdf-import-head">
             <span className="pdf-import-icon"><FileUp size={19} /></span>
-            <div className="pdf-import-copy"><strong>上传实验 PDF</strong><p>自动提取文字并填入下方表单，不会覆盖已有实验名称。</p></div>
+            <div className="pdf-import-copy"><strong>上传或拖入实验 PDF</strong><p>自动提取文字并填入下方表单，不会覆盖已有实验名称。</p></div>
             <label className={`secondary pdf-upload-button${pdfLoading ? ' disabled' : ''}`}>
               {pdfLoading ? <Loader2 size={15} className="spin" /> : <FileUp size={15} />}
               {pdfLoading ? '识别中…' : '选择 PDF'}
