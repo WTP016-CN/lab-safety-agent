@@ -13,7 +13,7 @@ const PARSE_OUTPUT_SCHEMA_SPEC = `
 严格输出以下结构（字段名不可改变）：
 {
   "experimentSummary": "对实验的简要复述（1 句话，≤ 80 字）",
-  "reagents": [{"name":"名称","cas":"CAS 或省略","concentration":"浓度或省略","amount":"用量或省略","categories":["strong_acid"],"hazards":["危险说明"]}],
+  "reagents": [{"name":"名称","cas":"CAS 或省略","concentration":"浓度或省略","amount":"用量或省略","categories":["strong_acid"],"hazards":["强腐蚀性","氧化性"]}],
   "conditions": [{"type":"heating","description":"条件描述","temperatureC":80,"duration":"2 小时"}],
   "initialRisk": "low | medium | high",
   "riskReasons": ["核心风险原因（2-4 条）"],
@@ -26,6 +26,7 @@ const PARSE_OUTPUT_SCHEMA_SPEC = `
   }]
 }
 categories 只能取：strong_acid, concentrated_sulfuric_acid, strong_base, strong_oxidizer, organic_reducer, cyanide, sulfide, fluoride, hydrofluoric_acid, mercury, chromium_vi, heavy_metal, halogenated_organic, nonhalogenated_organic。
+reagents[].categories、reagents[].hazards、riskReasons 必须均为 JSON 字符串数组（不要合并为单个字符串）。
 conditions.type 只能取：heating, digestion, reflux, evaporation, sealed, other。未知的 temperatureC 或 duration 字段请省略，不要填 null。
 若 next_action 为 "GENERATE"，informationComplete 必须为 true 且 missing_questions 必须为空数组 []；若为 "CLARIFY"，最多追问 5 题，每题 2-6 个选项，不要询问已明确的信息。
 `.trim();
