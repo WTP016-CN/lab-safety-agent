@@ -81,39 +81,66 @@ const questionSchema = z.object({
   rationale: z.preprocess(blankToUndefined, nonEmpty.default('补充关键安全条件以完成风险评估')),
 });
 
-export const parseResultSchema: z.ZodType<ParseResult, z.ZodTypeDef, unknown> = z
-  .object({
-    experimentSummary: nonEmpty,
-    reagents: list(reagentSchema),
-    conditions: list(conditionSchema),
-    initialRisk: riskLevel,
-    riskReasons: z.array(nonEmpty).min(1),
-    informationComplete: z.boolean().optional(),
-    next_action: z.enum(['CLARIFY', 'GENERATE']),
-    missing_questions: list(questionSchema),
-  })
-  .transform((value): ParseResult => ({
-    ...value,
-    // Keep `informationComplete` consistent with `next_action` even if the LLM contradicts itself.
-    informationComplete: value.next_action === 'GENERATE',
-    missing_questions: value.next_action === 'GENERATE' ? [] : value.missing_questions,
-  }))
-  .superRefine((value, context) => {
-    if (value.next_action === 'CLARIFY' && value.missing_questions.length === 0) {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['missing_questions'],
-        message: 'CLARIFY 分支必须提供至少一个追问问题',
-      });
-    }
-    if (value.next_action === 'GENERATE' && value.reagents.length === 0) {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['reagents'],
-        message: 'GENERATE 分支必须至少识别出一种试剂',
-      });
-    }
-  });
+function normalizeParseInput(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  let obj = raw as Record<string, unknown>;
+  // Unwrap accidental single-key container such as `{ "result": { ... } }` or `{ "parse": { ... } }`.
+  const keys = Object.keys(obj);
+  if (
+    keys.length === 1
+    && !('experimentSummary' in obj)
+    && !('next_action' in obj)
+    && obj[keys[0]]
+    && typeof obj[keys[0]] === 'object'
+    && !Array.isArray(obj[keys[0]])
+  ) {
+    obj = obj[keys[0]] as Record<string, unknown>;
+  }
+  return {
+    ...obj,
+    ...(!('next_action' in obj) && 'nextAction' in obj ? { next_action: obj.nextAction } : {}),
+    ...(!('missing_questions' in obj) && 'missingQuestions' in obj
+      ? { missing_questions: obj.missingQuestions }
+      : {}),
+  };
+}
+
+export const parseResultSchema: z.ZodType<ParseResult, z.ZodTypeDef, unknown> = z.preprocess(
+  normalizeParseInput,
+  z
+    .object({
+      experimentSummary: nonEmpty,
+      reagents: list(reagentSchema),
+      conditions: list(conditionSchema),
+      initialRisk: riskLevel,
+      riskReasons: z.array(nonEmpty).min(1),
+      informationComplete: z.boolean().optional(),
+      next_action: z.enum(['CLARIFY', 'GENERATE']),
+      missing_questions: list(questionSchema),
+    })
+    .transform((value): ParseResult => ({
+      ...value,
+      // Keep `informationComplete` consistent with `next_action` even if the LLM contradicts itself.
+      informationComplete: value.next_action === 'GENERATE',
+      missing_questions: value.next_action === 'GENERATE' ? [] : value.missing_questions,
+    }))
+    .superRefine((value, context) => {
+      if (value.next_action === 'CLARIFY' && value.missing_questions.length === 0) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['missing_questions'],
+          message: 'CLARIFY 分支必须提供至少一个追问问题',
+        });
+      }
+      if (value.next_action === 'GENERATE' && value.reagents.length === 0) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['reagents'],
+          message: 'GENERATE 分支必须至少识别出一种试剂',
+        });
+      }
+    }),
+);
 
 const compatibilitySchema = z.object({
   id: nonEmpty,
@@ -312,16 +339,24 @@ export function parseAgentJson(raw: string): unknown {
 }
 
 function validate<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, raw: string): T {
-  const parsed = schema.safeParse(parseAgentJson(raw));
+  const json = parseAgentJson(raw);
+  const parsed = schema.safeParse(json);
   if (!parsed.success) {
     const summary = parsed.error.issues
       .slice(0, 8)
       .map((issue) => `${issue.path.join('.') || 'root'}: ${issue.message}`)
       .join('；');
+    const receivedKeys =
+      json && typeof json === 'object' && !Array.isArray(json)
+        ? Object.keys(json as Record<string, unknown>).slice(0, 10)
+        : [];
+    const detail = receivedKeys.length
+      ? `${summary}（实际返回键：${receivedKeys.join(', ')}）`
+      : summary;
     throw new AgentOutputError(
       'schema_validation',
       '模型返回的 JSON 结构不符合安全审查协议，请重试本步骤。',
-      summary,
+      detail,
     );
   }
   return parsed.data;

@@ -9,24 +9,14 @@ const sharedRules = `
 不得建议将未知废液直接排入下水道、与未知废液混合、用不明容器暂存或私自焚烧。
 `.trim();
 
-export const PARSE_SYSTEM_PROMPT = `
-${sharedRules}
-
-当前任务：快速提取实验信息并进行风险初筛。根据原始输入：
-1. 提取每一种试剂、已知 CAS、浓度、用量和危险类别。
-2. 提取加热、回流、消解、密闭等操作条件。
-3. 评估低/中/高初始风险。强酸、六价铬、汞、氢氟酸、氰化物、硫化物或密闭加热通常至少为中危，组合风险应为高危。
-4. 判断安全信息是否完备。必须掌握影响风险控制的关键条件，特别关注酸种与浓度、是否涉及加热/密闭消解、氢氟酸、试剂用量、含汞/含铬材料及通风条件。
-5. 信息不足时 next_action 必须为 "CLARIFY"，missing_questions 给出 2-5 个结构化问题；信息充分时才可为 "GENERATE"，且 missing_questions 必须为空数组。
-6. 保持简洁：experimentSummary 用 1 句话概括（≤ 80 字）；riskReasons 给 2-4 条核心要点；直接基于输入判断，不要过度发散。
-
+const PARSE_OUTPUT_SCHEMA_SPEC = `
 严格输出以下结构（字段名不可改变）：
 {
-  "experimentSummary": "对实验的简要复述",
+  "experimentSummary": "对实验的简要复述（1 句话，≤ 80 字）",
   "reagents": [{"name":"名称","cas":"CAS 或省略","concentration":"浓度或省略","amount":"用量或省略","categories":["strong_acid"],"hazards":["危险说明"]}],
   "conditions": [{"type":"heating","description":"条件描述","temperatureC":80,"duration":"2 小时"}],
   "initialRisk": "low | medium | high",
-  "riskReasons": ["原因"],
+  "riskReasons": ["核心风险原因（2-4 条）"],
   "informationComplete": false,
   "next_action": "CLARIFY",
   "missing_questions": [{
@@ -37,15 +27,31 @@ ${sharedRules}
 }
 categories 只能取：strong_acid, concentrated_sulfuric_acid, strong_base, strong_oxidizer, organic_reducer, cyanide, sulfide, fluoride, hydrofluoric_acid, mercury, chromium_vi, heavy_metal, halogenated_organic, nonhalogenated_organic。
 conditions.type 只能取：heating, digestion, reflux, evaporation, sealed, other。未知的 temperatureC 或 duration 字段请省略，不要填 null。
-最多追问 5 题；每题 2-6 个选项；不要询问原始输入中已经明确的信息。
+若 next_action 为 "GENERATE"，informationComplete 必须为 true 且 missing_questions 必须为空数组 []；若为 "CLARIFY"，最多追问 5 题，每题 2-6 个选项，不要询问已明确的信息。
+`.trim();
+
+export const PARSE_SYSTEM_PROMPT = `
+${sharedRules}
+
+当前任务：快速提取实验信息并进行风险初筛。根据原始输入：
+1. 提取每一种试剂、已知 CAS、浓度、用量和危险类别。
+2. 提取加热、回流、消解、密闭等操作条件。
+3. 评估低/中/高初始风险。强酸、六价铬、汞、氢氟酸、氰化物、硫化物或密闭加热通常至少为中危，组合风险应为高危。
+4. 判断安全信息是否完备。必须掌握影响风险控制的关键条件，特别关注酸种与浓度、是否涉及加热/密闭消解、氢氟酸、试剂用量、含汞/含铬材料及通风条件。
+5. 信息不足时 next_action 必须为 "CLARIFY"，missing_questions 给出 2-5 个结构化问题；信息充分时才可为 "GENERATE"，且 missing_questions 必须为空数组。
+6. 保持简洁：直接基于输入判断，不要过度发散。
+
+${PARSE_OUTPUT_SCHEMA_SPEC}
 `.trim();
 
 export const CLARIFY_SYSTEM_PROMPT = `
 ${sharedRules}
 
-当前任务：读取“原始实验信息 + 全部历史追问与回答”，合并信息后快速重新做风险初筛。
-不得重复询问已经明确回答的信息。若答案仍有安全关键盲区，继续返回 CLARIFY 和新的针对性问题；若信息已足够，返回 GENERATE。
-你的输出必须与首次解析使用完全相同的 JSON 结构，内容保持精炼。
+当前任务：读取“原始实验信息 + 历史解析摘要 + 全部历史追问与回答”，合并信息后快速重新做风险初筛。
+不得重复询问已经明确回答的信息，并保留已识别的试剂与操作条件（按新回答补充更新）。
+若答案仍有安全关键盲区，继续返回 CLARIFY 和新的针对性问题；若信息已足够，返回 GENERATE 且 missing_questions 为空数组。
+
+${PARSE_OUTPUT_SCHEMA_SPEC}
 `.trim();
 
 function compactClarifications(context: SessionContext) {
@@ -72,9 +78,20 @@ export function buildParseUserPrompt(input: unknown): string {
 export function buildClarifyUserPrompt(context: SessionContext): string {
   const payload = {
     input: context.input,
+    ...(context.parse
+      ? {
+          previousParse: {
+            experimentSummary: context.parse.experimentSummary,
+            reagents: context.parse.reagents,
+            conditions: context.parse.conditions,
+            initialRisk: context.parse.initialRisk,
+            riskReasons: context.parse.riskReasons,
+          },
+        }
+      : {}),
     clarifications: compactClarifications(context),
   };
-  return `请基于原始信息和全部问答重新评估并返回严格 JSON：\n${JSON.stringify(payload)}`;
+  return `请基于原始信息和全部问答重新评估，按规定字段返回严格 JSON：\n${JSON.stringify(payload)}`;
 }
 
 export const GENERATE_SYSTEM_PROMPT = `

@@ -3,6 +3,7 @@ import type { ExperimentInput, SafetyDraft, WasteStream } from '../src/agent/typ
 import { inferHazardTags, isKnownReagent, lookupCatalogEntry, parseReagentList } from '../src/rules/reagentCatalog';
 import { auditSafetyDraft } from '../src/rules/safetyRules';
 import { validateParseResult, validateSafetyDraft } from '../src/agent/schemas';
+import { CLARIFY_SYSTEM_PROMPT, buildClarifyUserPrompt } from '../src/agent/prompts';
 import { LlmEngine, LlmRequestError } from '../src/agent/llmClient';
 import { buildMarkdown } from '../src/utils/exportReport';
 import { createSession } from '../src/agent/stateMachine';
@@ -98,6 +99,44 @@ describe('schema robustness', () => {
   it('treats a blank wasteStreamId as missing', () => {
     const raw = makeDraft({ reagentDisposition: [{ reagentName: 'a', destination: 'not_used', wasteStreamId: '', note: 'n' }] });
     expect(validateSafetyDraft(JSON.stringify(raw)).reagentDisposition[0].wasteStreamId).toBeUndefined();
+  });
+
+  it('includes full ParseResult schema in CLARIFY prompt and normalizes wrapped or camelCase ParseResult', () => {
+    expect(CLARIFY_SYSTEM_PROMPT).toContain('"experimentSummary"');
+    expect(CLARIFY_SYSTEM_PROMPT).toContain('"initialRisk"');
+    expect(CLARIFY_SYSTEM_PROMPT).toContain('"riskReasons"');
+    expect(CLARIFY_SYSTEM_PROMPT).toContain('"next_action"');
+
+    const session = createSession({ name: '土壤消解', procedure: '混合酸消解', reagentListText: '硝酸' });
+    const clarifyPrompt = buildClarifyUserPrompt({
+      ...session,
+      parse: {
+        experimentSummary: '土壤混合酸消解',
+        reagents: [{ name: '硝酸', categories: ['strong_acid'], hazards: ['强腐蚀'] }],
+        conditions: [],
+        initialRisk: 'high',
+        riskReasons: ['强酸消解'],
+        informationComplete: false,
+        next_action: 'CLARIFY',
+        missing_questions: [],
+      },
+    });
+    expect(clarifyPrompt).toContain('"previousParse"');
+    expect(clarifyPrompt).toContain('硝酸');
+
+    const normalized = validateParseResult(JSON.stringify({
+      result: {
+        experimentSummary: '已补充条件',
+        reagents: [{ name: '硝酸', categories: ['strong_acid'], hazards: ['强腐蚀'] }],
+        conditions: [],
+        initialRisk: 'high',
+        riskReasons: ['强酸消解'],
+        nextAction: 'GENERATE',
+        missingQuestions: [],
+      },
+    }));
+    expect(normalized.next_action).toBe('GENERATE');
+    expect(normalized.informationComplete).toBe(true);
   });
 });
 
