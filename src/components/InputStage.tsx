@@ -1,7 +1,9 @@
-import { ArrowRight, Beaker, CheckCircle2, CircleAlert, FileText, FileUp, FlaskConical, Loader2, Mountain, RefreshCw, Settings2, ShieldCheck, Trash2, Waves } from 'lucide-react';
-import { useRef, useState, type ChangeEvent, type DragEvent } from 'react';
+import { ArrowRight, Beaker, CheckCircle2, CircleAlert, FileText, FileUp, FlaskConical, Loader2, Mountain, Radar, RefreshCw, Settings2, ShieldCheck, Trash2, TriangleAlert, Waves } from 'lucide-react';
+import { useMemo, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
 import { isValidChatCompletionsUrl } from '../agent/llmClient';
+import { HAZARD_LABELS } from '../data/labels';
 import { PRESETS } from '../data/presets';
+import { previewReagentInput } from '../rules/safetyRules';
 import type { ExperimentInput, ModelSettings } from '../agent/types';
 import type { PdfExtractResult } from '../utils/pdfExtract';
 import { loadMockMode, loadSettings } from '../utils/storage';
@@ -48,6 +50,10 @@ export function InputStage({ onStart, disabled, settings, mockMode, input, onInp
     (value) => value.trim().length > 0,
   ).length;
   const valid = filledCount === 3;
+  const precheck = useMemo(
+    () => previewReagentInput(currentInput.reagentListText),
+    [currentInput.reagentListText],
+  );
 
   const updateInput = (next: ExperimentInput) => {
     setInternalInput(next);
@@ -189,6 +195,55 @@ export function InputStage({ onStart, disabled, settings, mockMode, input, onInp
         <label className="field"><span>实验名称 <b>*</b></span><input value={currentInput.name} onChange={(e) => updateInput({ ...currentInput, name: e.target.value })} placeholder="例如：重铬酸钾法测定水样 COD" /></label>
         <label className="field"><span>实验步骤 <b>*</b></span><textarea rows={5} value={currentInput.procedure} onChange={(e) => updateInput({ ...currentInput, procedure: e.target.value })} placeholder="描述操作流程，包括加热、消解、温度、时间和废液处理方式…" /></label>
         <label className="field"><span>拟用试剂清单 <b>*</b><small>每行一种，建议注明浓度、用量及 CAS</small></span><textarea rows={5} value={currentInput.reagentListText} onChange={(e) => updateInput({ ...currentInput, reagentListText: e.target.value })} placeholder={'重铬酸钾（0.25 mol/L，10.0 mL）\n浓硫酸（98%，约 30 mL）'} /></label>
+        {precheck.items.length > 0 && (
+          <div className="precheck-panel" role="region" aria-label="本地规则即时预检">
+            <div className="precheck-head">
+              <Radar size={15} />
+              <span>本地规则即时预检</span>
+              <span className="precheck-badge">
+                {precheck.alerts.length > 0
+                  ? `已识别 ${precheck.knownCount}/${precheck.items.length} 种 · ${precheck.alerts.length} 项预警`
+                  : `已识别 ${precheck.knownCount} 种`}
+              </span>
+            </div>
+            <div className="precheck-chips">
+              {precheck.items.map((item, index) => {
+                const tagLabels = [...new Set(item.tags.map((tag) => HAZARD_LABELS[tag]))].slice(0, 2);
+                const chipClass = [
+                  'precheck-chip',
+                  item.dangerous ? 'danger' : '',
+                  !item.known ? 'unknown' : '',
+                ].filter(Boolean).join(' ');
+                const tagSummary = !item.known
+                  ? (tagLabels.length > 0 ? `${tagLabels.join(' / ')} · 待查SDS` : '未收录·待查SDS')
+                  : (tagLabels.length > 0 ? tagLabels.join(' / ') : '常规');
+                return (
+                  <span className={chipClass} key={`${item.name}-${index}`}>
+                    <span>{item.name}</span>
+                    <span className="precheck-chip-tags">{tagSummary}</span>
+                    {item.cas && <span className="precheck-chip-cas">CAS {item.cas}</span>}
+                  </span>
+                );
+              })}
+            </div>
+            {precheck.alerts.length > 0 && (
+              <div className="precheck-alerts">
+                {precheck.alerts.map((alert) => (
+                  <div
+                    className={`precheck-alert ${alert.severity}`}
+                    key={alert.id}
+                    role={alert.severity === 'blocker' ? 'alert' : 'status'}
+                  >
+                    {alert.severity === 'blocker' ? <CircleAlert size={15} /> : <TriangleAlert size={15} />}
+                    <div>
+                      <strong>{alert.title}</strong>：{alert.detail}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         <div className="form-footer">
           <span><FileText size={15} /> AI 可能追问强酸浓度、加热方式及试剂规模</span>
           <div className="form-footer-actions">

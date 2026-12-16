@@ -125,6 +125,14 @@ export interface LocalRuleIssue {
   suggestion: string;
 }
 
+export interface WasteBucketSnapshot {
+  id: string;
+  category: WasteCategory;
+  bucketLabel: string;
+  hazardTags: HazardTag[];
+  mainComponents: string[];
+}
+
 export interface LocalAuditResult { passed: boolean; issues: LocalRuleIssue[]; }
 export interface AiAuditResult { passed: boolean; issues: string[]; }
 export interface AuditResult {
@@ -136,6 +144,18 @@ export interface AuditResult {
   passed: boolean;
   issues: string[];
   requiresManualReview: boolean;
+  /** True when live mode skipped a redundant AI audit because local rules already blocked an intermediate draft. */
+  aiSkippedOnLocalBlock?: boolean;
+  /** Lightweight snapshot of this draft's waste buckets so the report can render Before/After diffs. */
+  wasteBucketsSnapshot?: WasteBucketSnapshot[];
+}
+
+export interface LlmStreamProgress {
+  node: 'parse' | 'clarify' | 'generate' | 'audit';
+  phase: 'connecting' | 'thinking' | 'writing';
+  contentChars: number;
+  reasoningChars: number;
+  detectedSections: string[];
 }
 
 export interface AuditLoopState {

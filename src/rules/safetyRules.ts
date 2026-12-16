@@ -262,3 +262,163 @@ export function auditSafetyDraft(
     issues: uniqueIssues,
   };
 }
+
+export interface ReagentPrecheckItem {
+  name: string;
+  cas?: string;
+  tags: HazardTag[];
+  known: boolean;
+  dangerous: boolean;
+}
+
+export interface ReagentPrecheckAlert {
+  id: string;
+  severity: 'blocker' | 'warning';
+  title: string;
+  detail: string;
+}
+
+export interface ReagentPrecheckResult {
+  items: ReagentPrecheckItem[];
+  alerts: ReagentPrecheckAlert[];
+  knownCount: number;
+  unknownCount: number;
+}
+
+/**
+ * Zero-latency deterministic local pre-check for raw reagent list input.
+ */
+export function previewReagentInput(reagentListText: string): ReagentPrecheckResult {
+  const rawLines = reagentListText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  if (rawLines.length === 0) {
+    return { items: [], alerts: [], knownCount: 0, unknownCount: 0 };
+  }
+
+  const parsed = parseReagentList(reagentListText);
+  const items: ReagentPrecheckItem[] = parsed.map((reagent, index) => {
+    const rawLine = rawLines[index] ?? reagent.name;
+    const tags = inferHazardTags(rawLine);
+    const known = isKnownReagent(rawLine);
+    return {
+      name: reagent.name,
+      cas: reagent.cas,
+      tags,
+      known,
+      dangerous: hasDangerousHazard(tags),
+    };
+  });
+
+  const knownCount = items.filter((item) => item.known).length;
+  const unknownCount = items.length - knownCount;
+  const allTags = getComponentTags(rawLines);
+  const combinedText = rawLines.join('、');
+  const alerts: ReagentPrecheckAlert[] = [];
+
+  if (allTags.has('strong_acid') && allTags.has('cyanide')) {
+    alerts.push({
+      id: 'PRE-001',
+      severity: 'blocker',
+      title: '强酸 + 氰化物剧毒风险',
+      detail: '严禁混合，遇酸释放剧毒氰化氢（HCN）',
+    });
+  }
+
+  if (allTags.has('strong_acid') && allTags.has('sulfide')) {
+    alerts.push({
+      id: 'PRE-002',
+      severity: 'blocker',
+      title: '强酸 + 硫化物放气风险',
+      detail: '严禁混合，遇酸释放剧毒硫化氢（H₂S）',
+    });
+  }
+
+  if (
+    allTags.has('concentrated_sulfuric_acid')
+    && /氯酸[盐钾钠]|高锰酸钾|高氯酸/.test(combinedText)
+  ) {
+    alerts.push({
+      id: 'PRE-003',
+      severity: 'blocker',
+      title: '浓硫酸 + 强氧化剂剧烈反应风险',
+      detail: '分开操作与收集，防范剧烈放热或爆炸',
+    });
+  }
+
+  if (
+    allTags.has('strong_oxidizer')
+    && hasAnyTag(allTags, ['organic_reducer', 'nonhalogenated_organic', 'halogenated_organic'])
+  ) {
+    alerts.push({
+      id: 'PRE-004',
+      severity: 'blocker',
+      title: '强氧化剂 + 有机物配伍禁忌',
+      detail: '严禁与有机溶剂共桶或直接混合',
+    });
+  }
+
+  if (allTags.has('halogenated_organic') && allTags.has('nonhalogenated_organic')) {
+    alerts.push({
+      id: 'PRE-005',
+      severity: 'warning',
+      title: '含卤与非卤有机废液须分桶',
+      detail: '两类有机废液不可混倒',
+    });
+  }
+
+  if (allTags.has('mercury')) {
+    alerts.push({
+      id: 'PRE-006',
+      severity: 'warning',
+      title: '含汞专项收集',
+      detail: '废液须进入含汞专项桶，严禁混入普通酸/有机桶',
+    });
+  }
+
+  if (allTags.has('chromium_vi')) {
+    alerts.push({
+      id: 'PRE-007',
+      severity: 'warning',
+      title: '含六价铬专项收集',
+      detail: '须按含铬/重金属专项危废收集并标识',
+    });
+  }
+
+  if (allTags.has('hydrofluoric_acid')) {
+    alerts.push({
+      id: 'PRE-008',
+      severity: 'warning',
+      title: '氢氟酸（HF）高危与急救提示',
+      detail: '须配备葡萄糖酸钙凝胶、防渗容器，并使用含氟专项桶',
+    });
+  } else if (allTags.has('fluoride')) {
+    alerts.push({
+      id: 'PRE-008F',
+      severity: 'warning',
+      title: '含氟废液专项收集',
+      detail: '须使用含氟专项桶，避免玻璃器皿长期接触',
+    });
+  }
+
+  if (unknownCount > 0) {
+    const unknownNames = items.filter((item) => !item.known).map((item) => item.name);
+    const listed = unknownNames.slice(0, 3).join('、');
+    const suffix = unknownNames.length > 3 ? ` 等 ${unknownNames.length} 种` : '';
+    alerts.push({
+      id: 'PRE-009',
+      severity: 'warning',
+      title: '存在未收录试剂，须核实 SDS',
+      detail: `本地规则库未覆盖「${listed}${suffix}」，请核对原厂标签与 SDS 后确认危险属性`,
+    });
+  }
+
+  return {
+    items,
+    alerts,
+    knownCount,
+    unknownCount,
+  };
+}

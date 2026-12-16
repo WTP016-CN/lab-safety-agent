@@ -87,6 +87,8 @@ describe('offline mock workflow', () => {
     const context = generateContext(input);
     const draft = await engine.generate(context);
     expect(draft.wasteStreams[0].category).toBe('mercury');
+    expect(JSON.stringify(draft)).not.toMatch(/spilled/i);
+    expect(draft.emergencyProcedures.some((p) => p.scenario === '少量纳氏试剂泄漏')).toBe(true);
     expect(auditSafetyDraft(input, draft).passed).toBe(true);
     expect((await engine.audit(context, draft)).passed).toBe(true);
   });

@@ -232,7 +232,7 @@ function nesslerDraft(context: SessionContext): SafetyDraft {
     ],
     emergencyProcedures: [
       { scenario: '皮肤接触含汞试剂', immediateActions: ['立即用大量清水冲洗至少 15 分钟', '脱去污染物并报告指导教师', '携带试剂成分信息就医'] },
-      { scenario: '少量 spilled 试剂', immediateActions: ['停止操作并疏散无关人员', '使用汞专用吸附/收集工具清理，禁止使用普通吸尘器', '密封后按含汞危废标识并报告 EHS'] },
+      { scenario: '少量纳氏试剂泄漏', immediateActions: ['停止操作并疏散无关人员', '使用汞专用吸附/收集工具清理，禁止使用普通吸尘器', '密封后按含汞危废标识并报告 EHS'] },
     ],
     wasteStreams: [stream],
     reagentDisposition: [

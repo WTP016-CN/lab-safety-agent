@@ -3,11 +3,14 @@ import type {
   AgentEngine,
   ClarificationAnswer,
   ExperimentInput,
+  LlmStreamProgress,
+  LocalAuditResult,
   ModelSettings,
   ParseResult,
   SafetyDraft,
   SessionContext,
   StepError,
+  WasteBucketSnapshot,
   WorkflowState,
 } from './types';
 import { addTrace, createSession, failStep, nowIso, transition } from './stateMachine';
@@ -43,12 +46,25 @@ const resume = (session: SessionContext): SessionContext => ({
   workflow: { ...session.workflow, status: 'running', error: null },
 });
 
+function snapshotWasteBuckets(draft: SafetyDraft): WasteBucketSnapshot[] {
+  return draft.wasteStreams.map((stream) => ({
+    id: stream.id,
+    category: stream.category,
+    bucketLabel: stream.bucketLabel,
+    hazardTags: [...stream.hazardTags],
+    mainComponents: [...stream.mainComponents],
+  }));
+}
+
 export function useWorkflow(
   settings: ModelSettings,
   mockMode: boolean,
   onSettingsRequired: () => void,
 ) {
   const [session, setSession] = useState<SessionContext | null>(null);
+  const [streamProgress, setStreamProgress] = useState<LlmStreamProgress | null>(null);
+  const [stepStartedAt, setStepStartedAt] = useState<number | null>(null);
+  const [pendingLocalAudit, setPendingLocalAudit] = useState<LocalAuditResult | null>(null);
   const sessionRef = useRef<SessionContext | null>(null);
   /** Id of the session whose async chain currently owns the workflow, or null when idle. */
   const runningRef = useRef<string | null>(null);
@@ -75,14 +91,19 @@ export function useWorkflow(
     return true;
   }, [commit, isActive]);
 
-  const getEngine = useCallback((): AgentEngine => {
+  const getEngine = useCallback((sessionId: string): AgentEngine => {
     if (mockMode) return new MockAgentEngine();
     if (!settings.apiKey.trim()) {
       onSettingsRequired();
       throw new Error('未配置 API Key。请打开「模型设置」填写 Key，或开启离线演示模式。');
     }
-    return createLlmEngine(settings, { signal: abortRef.current?.signal });
-  }, [mockMode, onSettingsRequired, settings]);
+    return createLlmEngine(settings, {
+      signal: abortRef.current?.signal,
+      onProgress: (progress) => {
+        if (isActive(sessionId)) setStreamProgress(progress);
+      },
+    });
+  }, [isActive, mockMode, onSettingsRequired, settings]);
 
   const finishAudit = useCallback(async (
     current: SessionContext,
@@ -90,9 +111,22 @@ export function useWorkflow(
     local: ReturnType<typeof auditSafetyDraft>,
   ) => {
     let working = current;
+    const wasteBucketsSnapshot = snapshotWasteBuckets(draft);
+    const canFastRewrite = !mockMode && !local.passed && working.audit.retryCount < MAX_REWRITES;
     try {
-      const ai = await getEngine().audit(working, draft);
-      if (!isActive(working.id)) return;
+      let ai: { passed: boolean; issues: string[] };
+      let aiSkippedOnLocalBlock = false;
+
+      if (canFastRewrite) {
+        ai = { passed: true, issues: [] };
+        aiSkippedOnLocalBlock = true;
+      } else {
+        setStreamProgress(null);
+        setStepStartedAt(Date.now());
+        ai = await getEngine(working.id).audit(working, draft);
+        if (!isActive(working.id)) return;
+      }
+
       const passed = local.passed && ai.passed;
       const issues = [
         ...local.issues.map((issue) => `[${issue.ruleId}] ${issue.message} ${issue.suggestion}`),
@@ -107,6 +141,8 @@ export function useWorkflow(
         passed,
         issues,
         requiresManualReview: !passed && working.audit.retryCount >= MAX_REWRITES,
+        ...(aiSkippedOnLocalBlock ? { aiSkippedOnLocalBlock: true } : {}),
+        wasteBucketsSnapshot,
       };
       working = {
         ...working,
@@ -120,11 +156,18 @@ export function useWorkflow(
         working,
         'ai_audit',
         'AUDIT',
-        ai.passed ? '独立 AI 安全审核员复核通过' : `AI 审核提出 ${ai.issues.length} 项问题`,
+        aiSkippedOnLocalBlock
+          ? '本地规则已拦截必改项，跳过本轮 AI 复核并立即重写以提速'
+          : ai.passed
+            ? '独立 AI 安全审核员复核通过'
+            : `AI 审核提出 ${ai.issues.length} 项问题`,
         { attempt: draft.attempt },
       );
 
       if (passed) {
+        setStreamProgress(null);
+        setStepStartedAt(null);
+        setPendingLocalAudit(null);
         commitActive(transition(working, 'REPORT', 'done', '本地规则与 AI 审核均通过，生成最终报告'));
         return;
       }
@@ -142,8 +185,10 @@ export function useWorkflow(
           { attempt: nextAttempt, details: { issues } },
         );
         if (!commitActive(working)) return;
-        await new Promise((resolve) => setTimeout(resolve, 450));
-        if (!isActive(working.id)) return;
+        if (mockMode) {
+          await new Promise((resolve) => setTimeout(resolve, 1050));
+          if (!isActive(working.id)) return;
+        }
         await generateAndAudit(working, issues);
         return;
       }
@@ -151,8 +196,13 @@ export function useWorkflow(
         ...working,
         audit: { ...working.audit, requiresManualReview: true },
       };
+      setStreamProgress(null);
+      setStepStartedAt(null);
+      setPendingLocalAudit(null);
       commitActive(transition(working, 'REPORT', 'done', '达到最大自动重写次数，报告已标注人工复核'));
     } catch (error) {
+      setStreamProgress(null);
+      setStepStartedAt(null);
       if (!commitActive(failStep(working, toStepError(error, 'AUDIT')))) return;
       retryRef.current = async () => {
         const latest = sessionRef.current;
@@ -164,10 +214,13 @@ export function useWorkflow(
     }
   // generateAndAudit is declared below; both callbacks change together because they
   // share the same dependencies, so the closure never goes stale.
-  }, [commit, commitActive, getEngine, isActive]);
+  }, [commit, commitActive, getEngine, isActive, mockMode]);
 
   const generateAndAudit = useCallback(async (base: SessionContext, corrections: string[] = []) => {
     const attempt = base.audit.retryCount + 1;
+    setStreamProgress(null);
+    setPendingLocalAudit(null);
+    setStepStartedAt(Date.now());
     let working = addTrace(
       transition(base, 'GENERATE', 'running', attempt > 1 ? '根据审核问题自动重写安全方案' : '生成安全 SOP 与危废分类方案'),
       'llm_call',
@@ -179,7 +232,7 @@ export function useWorkflow(
     let draft: SafetyDraft;
     let local: ReturnType<typeof auditSafetyDraft>;
     try {
-      const generated = await getEngine().generate(working, corrections);
+      const generated = await getEngine(working.id).generate(working, corrections);
       if (!isActive(working.id)) return;
       // The attempt counter is owned by the workflow, not by the model output.
       draft = { ...generated, attempt };
@@ -190,7 +243,10 @@ export function useWorkflow(
       });
       commitActive(working);
       local = auditSafetyDraft(working.input, draft);
+      setPendingLocalAudit(local);
     } catch (error) {
+      setStreamProgress(null);
+      setStepStartedAt(null);
       if (!commitActive(failStep(working, toStepError(error, 'GENERATE')))) return;
       retryRef.current = async () => {
         const latest = sessionRef.current;
@@ -212,15 +268,20 @@ export function useWorkflow(
   }, [commitActive, finishAudit, getEngine, isActive]);
 
   const runParse = useCallback(async (base: SessionContext, mode: 'parse' | 'clarify') => {
+    setStreamProgress(null);
+    setPendingLocalAudit(null);
+    setStepStartedAt(Date.now());
     let working = mode === 'clarify'
       ? addTrace(base, 'llm_call', 'CLARIFY', '合并原始信息与全部历史问答，重新评估完整性')
       : addTrace(base, 'llm_call', 'PARSE', '提取试剂属性、操作条件并进行风险初筛');
     if (!commitActive(working)) return;
     let parsed: ParseResult;
     try {
-      const engine = getEngine();
+      const engine = getEngine(working.id);
       parsed = mode === 'clarify' ? await engine.clarify(working) : await engine.parse(working.input);
     } catch (error) {
+      setStreamProgress(null);
+      setStepStartedAt(null);
       if (!commitActive(failStep(working, toStepError(error, working.workflow.state)))) return;
       retryRef.current = async () => {
         const latest = sessionRef.current;
@@ -235,6 +296,8 @@ export function useWorkflow(
 
     working = addTrace({ ...working, parse: parsed }, 'llm_result', working.workflow.state, mode === 'clarify' ? '信息完整性重新评估完成' : '实验信息解析完成');
     if (parsed.next_action === 'CLARIFY') {
+      setStreamProgress(null);
+      setStepStartedAt(null);
       working = transition(
         working,
         'CLARIFY',
@@ -276,6 +339,9 @@ export function useWorkflow(
     abortRef.current = null;
     runningRef.current = null;
     retryRef.current = null;
+    setStreamProgress(null);
+    setStepStartedAt(null);
+    setPendingLocalAudit(null);
   }, []);
 
   const start = useCallback(async (input: ExperimentInput) => {
@@ -333,5 +399,8 @@ export function useWorkflow(
     reset,
     load,
     busy: session?.workflow.status === 'running',
+    streamProgress,
+    stepStartedAt,
+    pendingLocalAudit,
   };
 }

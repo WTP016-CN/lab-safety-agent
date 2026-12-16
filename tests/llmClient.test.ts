@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   LlmEngine,
   LlmRequestError,
+  detectStreamSections,
   extractCompletionText,
   fetchModelIds,
   isValidChatCompletionsUrl,
@@ -10,6 +11,7 @@ import {
   resolveChatCompletionsUrl,
   resolveModelsUrl,
 } from '../src/agent/llmClient';
+import type { LlmStreamProgress } from '../src/agent/types';
 import { cleanJsonText, parseAgentJson, validateSafetyDraft } from '../src/agent/schemas';
 import { createSession } from '../src/agent/stateMachine';
 import { DEFAULT_SETTINGS, loadSettings } from '../src/utils/storage';
@@ -238,5 +240,108 @@ describe('real-world LLM compatibility', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe('incremental SSE streaming & progress telemetry', () => {
+  it('detectStreamSections identifies generated JSON sections per workflow node', () => {
+    expect(detectStreamSections('generate', '')).toEqual([]);
+    expect(
+      detectStreamSections(
+        'parse',
+        '{"experimentSummary":"COD","reagents":[],"conditions":[],"initialRisk":"high","next_action":"GENERATE"}',
+      ),
+    ).toEqual(['试剂提取', '操作条件', '风险初筛', '完备性判断']);
+    expect(
+      detectStreamSections(
+        'generate',
+        '{"compatibilityWarnings":[],"ppe":{},"sop":[],"wasteStreams":[]}',
+      ),
+    ).toEqual(['配伍禁忌', '个人防护', '安全 SOP', '危废分类']);
+    expect(detectStreamSections('audit', '{"passed":true,"issues":[]}')).toEqual([
+      '复核结论',
+      '问题清单',
+    ]);
+  });
+
+  it('emits connecting -> thinking -> writing progress and detected sections during incremental SSE', async () => {
+    const encoder = new TextEncoder();
+    const chunks = [
+      'data: {"choices":[{"delta":{"reasoning_content":"分析试剂危险特性"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"{\\"passed\\":true,"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"\\"issues\\":[]}"},"finish_reason":"stop"}]}\n\n',
+      'data: [DONE]\n\n',
+    ];
+
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      expect(body.stream).toBe(true);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) {
+            controller.enqueue(encoder.encode(chunk));
+          }
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    });
+
+    const events: LlmStreamProgress[] = [];
+    const engine = new LlmEngine(
+      { baseUrl: 'https://api.example.com/v1/chat/completions', apiKey: 'sk-test', model: 'deepseek-flash' },
+      {
+        fetchImpl: fetchImpl as typeof fetch,
+        onProgress: (progress) => events.push({ ...progress, detectedSections: [...progress.detectedSections] }),
+      },
+    );
+
+    const result = await engine.audit(
+      createSession({ name: 'COD', procedure: '回流', reagentListText: '重铬酸钾' }),
+      sampleDraft,
+    );
+    expect(result).toEqual({ passed: true, issues: [] });
+    expect(events.map((e) => e.phase)).toEqual(expect.arrayContaining(['connecting', 'thinking', 'writing']));
+    expect(events.every((e) => e.node === 'audit')).toBe(true);
+    const thinking = events.find((e) => e.phase === 'thinking');
+    expect(thinking?.reasoningChars).toBeGreaterThan(0);
+    const finalEvent = events.at(-1);
+    expect(finalEvent?.phase).toBe('writing');
+    expect(finalEvent?.contentChars).toBe(auditOkJson.length);
+    expect(finalEvent?.detectedSections).toEqual(['复核结论', '问题清单']);
+  });
+
+  it('falls back to non-streaming when a provider rejects stream:true with HTTP 400', async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      calls.push(body);
+      if (body.stream) {
+        return new Response(
+          JSON.stringify({ error: { message: 'Unsupported parameter: stream is not supported for this model' } }),
+          { status: 400 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: auditOkJson }, finish_reason: 'stop' }],
+        }),
+        { status: 200 },
+      );
+    });
+
+    const text = await requestChatCompletionText(
+      { baseUrl: 'https://api.example.com/v1/chat/completions', apiKey: 'sk-test', model: 'custom-model' },
+      [{ role: 'user', content: 'audit' }],
+      { fetchImpl: fetchImpl as typeof fetch, preferStream: true },
+    );
+
+    expect(text).toBe(auditOkJson);
+    expect(calls).toHaveLength(2);
+    expect(calls[0].stream).toBe(true);
+    expect(calls[1].stream).toBeUndefined();
   });
 });

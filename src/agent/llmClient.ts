@@ -2,6 +2,7 @@ import type {
   AgentEngine,
   AiAuditResult,
   ExperimentInput,
+  LlmStreamProgress,
   ModelSettings,
   ParseResult,
   SafetyDraft,
@@ -112,16 +113,29 @@ export interface ChatMessage {
   content: ChatMessageContent;
 }
 
+export interface ChatCompletionProgress {
+  phase: 'connecting' | 'thinking' | 'writing';
+  contentChars: number;
+  reasoningChars: number;
+  contentPreview?: string;
+}
+
 export interface ChatCompletionRequestOptions {
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
+  /** Prefer incremental SSE streaming for faster time-to-first-token and live UI feedback. */
+  preferStream?: boolean;
+  onProgress?: (progress: ChatCompletionProgress) => void;
 }
 
 export interface LlmClientOptions {
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
   onRequest?: (node: 'parse' | 'clarify' | 'generate' | 'audit') => void;
+  onProgress?: (progress: LlmStreamProgress) => void;
+  /** Prefer SSE streaming when calling the model (enabled automatically when `onProgress` is set). */
+  preferStream?: boolean;
   /** External cancellation (e.g. the user starts a new review while a request is in flight). */
   signal?: AbortSignal;
 }
@@ -195,63 +209,207 @@ function errorFromEnvelope(data: ChatCompletionResponse): string | null {
   return null;
 }
 
+const NODE_SECTION_PATTERNS: Record<
+  LlmStreamProgress['node'],
+  Array<[RegExp, string]>
+> = {
+  parse: [
+    [/"reagents"\s*:/, '试剂提取'],
+    [/"conditions"\s*:/, '操作条件'],
+    [/"initialRisk"\s*:/, '风险初筛'],
+    [/"next_action"\s*:/, '完备性判断'],
+  ],
+  clarify: [
+    [/"reagents"\s*:/, '合并试剂'],
+    [/"conditions"\s*:/, '更新条件'],
+    [/"initialRisk"\s*:/, '风险重估'],
+    [/"next_action"\s*:/, '完备性判断'],
+  ],
+  generate: [
+    [/"compatibilityWarnings"\s*:/, '配伍禁忌'],
+    [/"ppe"\s*:/, '个人防护'],
+    [/"sop"\s*:/, '安全 SOP'],
+    [/"emergencyProcedures"\s*:/, '应急处置'],
+    [/"wasteStreams"\s*:/, '危废分类'],
+    [/"reagentDisposition"\s*:/, '试剂去向'],
+    [/"checklist"\s*:/, '安全自查'],
+  ],
+  audit: [
+    [/"passed"\s*:/, '复核结论'],
+    [/"issues"\s*:/, '问题清单'],
+  ],
+};
+
+export function detectStreamSections(
+  node: LlmStreamProgress['node'],
+  content: string,
+): string[] {
+  if (!content) return [];
+  return NODE_SECTION_PATTERNS[node]
+    .filter(([pattern]) => pattern.test(content))
+    .map(([, label]) => label);
+}
+
+interface SseAccumulator {
+  content: string;
+  reasoning: string;
+  finishReason: string | null;
+  lastError?: ChatCompletionResponse['error'];
+  parsedAny: boolean;
+}
+
+function consumeSseLine(rawLine: string, acc: SseAccumulator): void {
+  const line = rawLine.trim();
+  if (!line.startsWith('data:')) return;
+  const payload = line.slice(5).trim();
+  if (!payload || payload === '[DONE]') return;
+  try {
+    const chunk = JSON.parse(payload) as ChatCompletionResponse & {
+      type?: string;
+      delta?: string;
+    };
+    acc.parsedAny = true;
+    if (chunk.error) acc.lastError = chunk.error;
+
+    // OpenAI Responses SSE (`response.output_text.delta`)
+    if (chunk.type === 'response.output_text.delta' && typeof chunk.delta === 'string') {
+      acc.content += chunk.delta;
+      return;
+    }
+
+    const choice = chunk.choices?.[0];
+    if (choice?.finish_reason) acc.finishReason = choice.finish_reason;
+    const delta = choice?.delta ?? choice?.message;
+    if (typeof delta?.content === 'string') acc.content += delta.content;
+    else if (Array.isArray(delta?.content)) acc.content += partsAsText(delta.content);
+    else if (typeof choice?.text === 'string') acc.content += choice.text;
+
+    const deltaReasoning = delta?.reasoning_content ?? delta?.reasoning;
+    if (typeof deltaReasoning === 'string') acc.reasoning += deltaReasoning;
+  } catch {
+    // Ignore keepalive or partial comment lines.
+  }
+}
+
+function finalizeSse(acc: SseAccumulator): ChatCompletionResponse | null {
+  if (!acc.parsedAny) return null;
+  return {
+    ...(acc.lastError ? { error: acc.lastError } : {}),
+    choices: [
+      {
+        message: {
+          content: acc.content,
+          ...(acc.reasoning ? { reasoning_content: acc.reasoning } : {}),
+        },
+        finish_reason: acc.finishReason,
+      },
+    ],
+  };
+}
+
 /** Reassembles an OpenAI SSE (`data: {...}`) payload into a single response object. */
 export function parseSseTranscript(raw: string): ChatCompletionResponse | null {
   const lines = raw.split(/\r?\n/);
   if (!lines.some((line) => line.startsWith('data:'))) return null;
 
-  let content = '';
-  let reasoning = '';
-  let finishReason: string | null = null;
-  let lastError: ChatCompletionResponse['error'];
-  let parsedAny = false;
-
+  const acc: SseAccumulator = {
+    content: '',
+    reasoning: '',
+    finishReason: null,
+    parsedAny: false,
+  };
   for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line.startsWith('data:')) continue;
-    const payload = line.slice(5).trim();
-    if (!payload || payload === '[DONE]') continue;
-    try {
-      const chunk = JSON.parse(payload) as ChatCompletionResponse & {
-        type?: string;
-        delta?: string;
-      };
-      parsedAny = true;
-      if (chunk.error) lastError = chunk.error;
+    consumeSseLine(rawLine, acc);
+  }
+  return finalizeSse(acc);
+}
 
-      // OpenAI Responses SSE (`response.output_text.delta`)
-      if (chunk.type === 'response.output_text.delta' && typeof chunk.delta === 'string') {
-        content += chunk.delta;
-        continue;
+async function readIncrementalStream(
+  response: Response,
+  onProgress?: (progress: ChatCompletionProgress) => void,
+): Promise<{ bodyText: string; sseBody: ChatCompletionResponse | null }> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const bodyText = await response.text();
+    const trimmed = bodyText.trim();
+    const sseBody =
+      trimmed.startsWith('data:') || trimmed.includes('\ndata:')
+        ? parseSseTranscript(bodyText)
+        : null;
+    if (sseBody && onProgress) {
+      const msg = sseBody.choices?.[0]?.message;
+      const content = typeof msg?.content === 'string' ? msg.content : '';
+      const reasoning = typeof msg?.reasoning_content === 'string' ? msg.reasoning_content : '';
+      onProgress({
+        phase: content ? 'writing' : reasoning ? 'thinking' : 'connecting',
+        contentChars: content.length,
+        reasoningChars: reasoning.length,
+        contentPreview: content,
+      });
+    }
+    return { bodyText, sseBody };
+  }
+
+  const decoder = new TextDecoder();
+  const acc: SseAccumulator = {
+    content: '',
+    reasoning: '',
+    finishReason: null,
+    parsedAny: false,
+  };
+  let fullRaw = '';
+  let lineBuffer = '';
+  let lastEmit = 0;
+  let lastPhase: ChatCompletionProgress['phase'] = 'connecting';
+
+  const emitProgress = (force = false) => {
+    if (!onProgress) return;
+    const phase: ChatCompletionProgress['phase'] =
+      acc.content.length > 0 ? 'writing' : acc.reasoning.length > 0 ? 'thinking' : 'connecting';
+    const now = Date.now();
+    if (!force && phase === lastPhase && now - lastEmit < 80) return;
+    lastEmit = now;
+    lastPhase = phase;
+    onProgress({
+      phase,
+      contentChars: acc.content.length,
+      reasoningChars: acc.reasoning.length,
+      contentPreview: acc.content,
+    });
+  };
+
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const chunkText = decoder.decode(value, { stream: true });
+      fullRaw += chunkText;
+      lineBuffer += chunkText;
+      const lines = lineBuffer.split(/\r?\n/);
+      lineBuffer = lines.pop() ?? '';
+      for (const line of lines) {
+        consumeSseLine(line, acc);
       }
-
-      const choice = chunk.choices?.[0];
-      if (choice?.finish_reason) finishReason = choice.finish_reason;
-      const delta = choice?.delta ?? choice?.message;
-      if (typeof delta?.content === 'string') content += delta.content;
-      else if (Array.isArray(delta?.content)) content += partsAsText(delta.content);
-      else if (typeof choice?.text === 'string') content += choice.text;
-
-      const deltaReasoning = delta?.reasoning_content ?? delta?.reasoning;
-      if (typeof deltaReasoning === 'string') reasoning += deltaReasoning;
+      if (acc.parsedAny) emitProgress(false);
+    }
+    const tail = decoder.decode();
+    if (tail) {
+      fullRaw += tail;
+      lineBuffer += tail;
+    }
+    if (lineBuffer.trim()) {
+      consumeSseLine(lineBuffer, acc);
+    }
+    if (acc.parsedAny) emitProgress(true);
+  } finally {
+    try {
+      reader.releaseLock();
     } catch {
-      // Ignore keepalive or partial comment lines.
+      // Ignore lock release errors
     }
   }
 
-  if (!parsedAny) return null;
-  return {
-    ...(lastError ? { error: lastError } : {}),
-    choices: [
-      {
-        message: {
-          content,
-          ...(reasoning ? { reasoning_content: reasoning } : {}),
-        },
-        finish_reason: finishReason,
-      },
-    ],
-  };
+  return { bodyText: fullRaw, sseBody: finalizeSse(acc) };
 }
 
 function summarizeDebug(url: string, status: number, bodyText: string, data: ChatCompletionResponse): string {
@@ -335,13 +493,15 @@ type CompletionAttemptResult =
   | { kind: 'truncated'; error: LlmRequestError }
   | { kind: 'empty'; canRetryStream: boolean; error: LlmRequestError }
   | { kind: 'temperature_unsupported'; error: LlmRequestError }
+  | { kind: 'stream_unsupported'; error: LlmRequestError }
   | { kind: 'max_tokens_out_of_range'; error: LlmRequestError };
 
 async function requestCompletionOnce(
   settings: ModelSettings,
   messages: ChatMessage[],
   attempt: RequestAttemptOptions,
-  options: Required<Pick<ChatCompletionRequestOptions, 'timeoutMs' | 'fetchImpl'>> & Pick<ChatCompletionRequestOptions, 'signal'>,
+  options: Required<Pick<ChatCompletionRequestOptions, 'timeoutMs' | 'fetchImpl'>>
+    & Pick<ChatCompletionRequestOptions, 'signal' | 'onProgress'>,
 ): Promise<CompletionAttemptResult> {
   if (options.signal?.aborted) {
     throw new LlmRequestError('unknown', '请求已取消。', false);
@@ -353,6 +513,7 @@ async function requestCompletionOnce(
   options.signal?.addEventListener('abort', cancel, { once: true });
 
   try {
+    options.onProgress?.({ phase: 'connecting', contentChars: 0, reasoningChars: 0 });
     const payload: Record<string, unknown> = {
       model: settings.model,
       messages,
@@ -372,7 +533,15 @@ async function requestCompletionOnce(
       signal: controller.signal,
     });
 
-    const bodyText = await response.text();
+    let bodyText: string;
+    let body: ChatCompletionResponse | null = null;
+    if (attempt.stream && response.ok) {
+      const streamed = await readIncrementalStream(response, options.onProgress);
+      bodyText = streamed.bodyText;
+      body = streamed.sseBody;
+    } else {
+      bodyText = await response.text();
+    }
     if (response.ok && !bodyText.trim()) {
       return {
         kind: 'empty',
@@ -386,9 +555,8 @@ async function requestCompletionOnce(
       };
     }
 
-    let body: ChatCompletionResponse | null = null;
     const trimmed = bodyText.trim();
-    if (trimmed.startsWith('data:') || trimmed.includes('\ndata:')) {
+    if (!body && (trimmed.startsWith('data:') || trimmed.includes('\ndata:'))) {
       body = parseSseTranscript(bodyText);
     }
     if (!body && trimmed) {
@@ -418,6 +586,12 @@ async function requestCompletionOnce(
         return {
           kind: 'temperature_unsupported',
           error: new LlmRequestError('http', `模型不支持当前 temperature 参数：${serverMessage}`, false, serverMessage),
+        };
+      }
+      if (response.status === 400 && attempt.stream && /stream/i.test(serverMessage)) {
+        return {
+          kind: 'stream_unsupported',
+          error: new LlmRequestError('http', `模型不支持流式输出：${serverMessage}`, false, serverMessage),
         };
       }
       if (response.status === 400 && /max_tokens/i.test(serverMessage) && attempt.maxTokens) {
@@ -575,14 +749,38 @@ export async function requestChatCompletionText(
     timeoutMs: options.timeoutMs ?? 120_000,
     fetchImpl: options.fetchImpl ?? defaultFetch,
     signal: options.signal,
+    onProgress: options.onProgress,
   };
 
-  const omitTemp = FIXED_TEMPERATURE_MODEL.test(normalized.model);
-  let result = await requestCompletionOnce(normalized, messages, { omitTemperature: omitTemp }, resolvedOptions);
+  let omitTemp = FIXED_TEMPERATURE_MODEL.test(normalized.model);
+  let useStream = Boolean(options.preferStream || options.onProgress);
+  let result = await requestCompletionOnce(
+    normalized,
+    messages,
+    { omitTemperature: omitTemp, stream: useStream },
+    resolvedOptions,
+  );
 
-  // 1. Model rejected `temperature: 0.1` (e.g. kimi-k2.5 / reasoning model behind alias)
+  // 1a. Model rejected `stream: true`
+  if (result.kind === 'stream_unsupported' && useStream) {
+    useStream = false;
+    result = await requestCompletionOnce(
+      normalized,
+      messages,
+      { omitTemperature: omitTemp, stream: false },
+      resolvedOptions,
+    );
+  }
+
+  // 1b. Model rejected `temperature: 0.1` (e.g. kimi-k2.5 / reasoning model behind alias)
   if (result.kind === 'temperature_unsupported' && !omitTemp) {
-    result = await requestCompletionOnce(normalized, messages, { omitTemperature: true }, resolvedOptions);
+    omitTemp = true;
+    result = await requestCompletionOnce(
+      normalized,
+      messages,
+      { omitTemperature: true, stream: useStream },
+      resolvedOptions,
+    );
   }
 
   // 2. Server's default `max_tokens` was too small and cut off thinking/output (`finish_reason: length`)
@@ -590,14 +788,14 @@ export async function requestChatCompletionText(
     let retry = await requestCompletionOnce(
       normalized,
       messages,
-      { omitTemperature: true, maxTokens: 32_768 },
+      { omitTemperature: true, maxTokens: 32_768, stream: useStream },
       resolvedOptions,
     );
     if (retry.kind === 'max_tokens_out_of_range') {
       retry = await requestCompletionOnce(
         normalized,
         messages,
-        { omitTemperature: true, maxTokens: 16_384 },
+        { omitTemperature: true, maxTokens: 16_384, stream: useStream },
         resolvedOptions,
       );
     }
@@ -605,7 +803,7 @@ export async function requestChatCompletionText(
       retry = await requestCompletionOnce(
         normalized,
         messages,
-        { omitTemperature: true, maxTokens: 8_192 },
+        { omitTemperature: true, maxTokens: 8_192, stream: useStream },
         resolvedOptions,
       );
     }
@@ -627,6 +825,21 @@ export async function requestChatCompletionText(
     }
   }
 
+  // 4. Conversely, if streaming yielded empty text on a quirky relay, try non-streaming once
+  if (result.kind === 'empty' && useStream) {
+    try {
+      const fallback = await requestCompletionOnce(
+        normalized,
+        messages,
+        { omitTemperature: omitTemp, stream: false },
+        resolvedOptions,
+      );
+      if (fallback.kind === 'ok') return fallback.text;
+    } catch {
+      // Keep the original diagnostic error.
+    }
+  }
+
   if (result.kind === 'ok') return result.text;
   throw result.error;
 }
@@ -636,6 +849,8 @@ export class LlmEngine implements AgentEngine {
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
   private readonly onRequest?: LlmClientOptions['onRequest'];
+  private readonly onProgress?: LlmClientOptions['onProgress'];
+  private readonly preferStream: boolean;
   private readonly signal?: AbortSignal;
 
   constructor(settings: ModelSettings, options: LlmClientOptions = {}) {
@@ -647,6 +862,8 @@ export class LlmEngine implements AgentEngine {
     this.timeoutMs = options.timeoutMs ?? 120_000;
     this.fetchImpl = options.fetchImpl ?? defaultFetch;
     this.onRequest = options.onRequest;
+    this.onProgress = options.onProgress;
+    this.preferStream = Boolean(options.preferStream || options.onProgress);
     this.signal = options.signal;
   }
 
@@ -709,6 +926,20 @@ export class LlmEngine implements AgentEngine {
         timeoutMs: this.timeoutMs,
         fetchImpl: this.fetchImpl,
         signal: this.signal,
+        preferStream: this.preferStream,
+        ...(this.onProgress
+          ? {
+              onProgress: (progress) => {
+                this.onProgress?.({
+                  node,
+                  phase: progress.phase,
+                  contentChars: progress.contentChars,
+                  reasoningChars: progress.reasoningChars,
+                  detectedSections: detectStreamSections(node, progress.contentPreview ?? ''),
+                });
+              },
+            }
+          : {}),
       },
     );
     try {
